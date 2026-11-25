@@ -4770,9 +4770,11 @@ void TQueryItem::ParseWordStr(const TStr& WordStr, const TWPt<TIndexVoc>& IndexV
         }
         TUInt64V TokWordIdV; IndexVoc->GetWordIdV(KeyId, WordStr, TokWordIdV);
         // drop the position gaps (left by a tokenizer for removed stop words and
-        // sentence breaks): each gap between two words puts them one position
+        // filtered tokens): each gap between two words puts them one position
         // further apart, so a phrase asks for the exact distance and a wider
-        // MaxPosDiff window shifts by the gaps
+        // MaxPosDiff window shifts by the gaps. A MaxPosDiff of 0 matches nothing
+        // (no two words share a position), with gaps as without them - shifted by
+        // the gaps it turned into a NEAR window
         WordIdV.Gen(TokWordIdV.Len(), 0); MinPosDiffV.Clr(); MaxPosDiffV.Clr();
         int Gaps = 0; bool GapsP = false;
         for (int TokN = 0; TokN < TokWordIdV.Len(); TokN++) {
@@ -4780,7 +4782,7 @@ void TQueryItem::ParseWordStr(const TStr& WordStr, const TWPt<TIndexVoc>& IndexV
             if (WordId == TIndexVoc::PosGapWordId) { Gaps++; GapsP = true; continue; }
             if (!WordIdV.Empty()) {
                 MinPosDiffV.Add(1 + Gaps);
-                MaxPosDiffV.Add(MaxPosDiff > 0 ? MaxPosDiff + Gaps : MaxPosDiff - Gaps);
+                MaxPosDiffV.Add(MaxPosDiff > 0 ? MaxPosDiff + Gaps : (MaxPosDiff < 0 ? MaxPosDiff - Gaps : 0));
             }
             WordIdV.Add(WordId); Gaps = 0;
         }

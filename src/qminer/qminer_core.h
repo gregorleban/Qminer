@@ -2544,7 +2544,7 @@ private:
     TIndexVoc(TSIn& SIn);
 public:
     /// The empty token is a position gap: tokenizers that keep the positions of
-    /// the words they drop (stop words, sentence breaks) emit one "" per skipped
+    /// the words they drop (stop words, filtered tokens) emit one "" per skipped
     /// position. GetWordIdV and AddWordIdV map it to this word id, which
     /// advances the position in a text position key but is never indexed and
     /// never added to a vocabulary

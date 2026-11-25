@@ -12,7 +12,7 @@ using namespace TQm;
 using namespace TQm::TStorage;
 
 // Tests for position gaps: a tokenizer that keeps the positions of the words it
-// drops (stop words, sentence breaks) returns one "" token per skipped position.
+// drops (stop words, filtered tokens) returns one "" token per skipped position.
 // The index advances the position for it but indexes nothing, and a phrase can ask
 // for the exact distance between its words (a minimum next to the maximum).
 
@@ -128,7 +128,7 @@ TEST(PosGaps, IndexSearchAndDeleteWithGaps) { try {
         TokArtVal->AddToObj("$TitleTokens", TJsonVal::NewArr(TokV));
         TokArtVal->AddToObj("$BodyTokens", TJsonVal::NewArr(TokV));
         ArticleStore->AddRec(TokArtVal);
-        // adjacent, and a sentence break of 3 between them
+        // adjacent, and three dropped words between them
         ArticleStore->AddRec(PgArticle("adjacent", "bank america"));
         ArticleStore->AddRec(PgArticle("break", "bank _ _ _ america"));
 
@@ -204,7 +204,7 @@ TEST(PosGaps, UpdateMovesThePositions) { try {
 
         const uint64 RecId = ArticleStore->AddRec(PgArticle("upd", "bank _ america"));
         EXPECT_EQ(1, PgSearchPos(Base, ArticleStore, "bank america", PgIntV(2), PgIntV(2)));
-        // a sentence break instead of the stop word: america moves from position 2 to 4
+        // three dropped words instead of one: america moves from position 2 to 4
         ArticleStore->SetFieldNmStr(RecId, "Body", "bank _ _ _ america");
         EXPECT_EQ(0, PgSearchPos(Base, ArticleStore, "bank america", PgIntV(2), PgIntV(2)));
         EXPECT_EQ(1, PgSearchPos(Base, ArticleStore, "bank america", PgIntV(4), PgIntV(4)));
@@ -259,6 +259,10 @@ TEST(PosGaps, QueryStringGaps) { try {
         // the json query language: "$diff" 2 with one gap is the forward window [2, 3]
         EXPECT_EQ(1, (int) Base->Search(TStr("{\"$from\":\"Article\",\"Body\":{\"$str\":\"bank _ america\",\"$diff\":2}}"))->GetRecs());
         EXPECT_EQ(2, (int) Base->Search(TStr("{\"$from\":\"Article\",\"Body\":{\"$str\":\"bank america\",\"$diff\":2}}"))->GetRecs());
+        // "$diff" 0 matches nothing, with gaps as without them (shifted by the gap it was a NEAR window of 1,
+        // which matched the adjacent words)
+        EXPECT_EQ(0, (int) Base->Search(TStr("{\"$from\":\"Article\",\"Body\":{\"$str\":\"bank america\",\"$diff\":0}}"))->GetRecs());
+        EXPECT_EQ(0, (int) Base->Search(TStr("{\"$from\":\"Article\",\"Body\":{\"$str\":\"bank _ america\",\"$diff\":0}}"))->GetRecs());
         // a text key has no positions: the words of the query must all be there, the gaps are not words
         EXPECT_EQ(4, (int) Base->Search(TQueryItem(Base, "Article", "Title", "bank _ america", oqctEqual))->GetRecs());
     }
