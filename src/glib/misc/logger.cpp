@@ -80,6 +80,8 @@ void TLogger::NotifyErr(const char *Str, const PExcept& Except)
 
 void TLogger::NotifyFmt(const TNotifyType& Type, const char *FmtStr, va_list argptr)
 {
+    // NotifyBuff is shared: hold the lock from formatting until the line is written
+    std::lock_guard<std::recursive_mutex> Lock(LogMx);
     const int RetVal=vsnprintf(NotifyBuff, NOTIFY_BUFF_SIZE-2, FmtStr, argptr);
     if (RetVal < 0) {
         return;
@@ -89,6 +91,7 @@ void TLogger::NotifyFmt(const TNotifyType& Type, const char *FmtStr, va_list arg
 
 void TLogger::Notify(const TNotifyType& Type, const char *Str)
 {
+    std::lock_guard<std::recursive_mutex> Lock(LogMx);
     try {
         TChA FullStr;
         // prepend spaces if necessary
@@ -112,6 +115,7 @@ void TLogger::Notify(const TNotifyType& Type, const char *Str)
 
 void TLogger::StatusFmt(const char *FmtStr, ...)
 {
+    std::lock_guard<std::recursive_mutex> Lock(LogMx);
     va_list valist; va_start(valist, FmtStr);
     const int RetVal = vsnprintf(NotifyBuff, NOTIFY_BUFF_SIZE - 2, FmtStr, valist);
     va_end(valist);
@@ -123,6 +127,7 @@ void TLogger::StatusFmt(const char *FmtStr, ...)
 
 void TLogger::Status(const char *Str)
 {
+    std::lock_guard<std::recursive_mutex> Lock(LogMx);
     try {
         TChA FullStr;
         // prepend spaces if necessary

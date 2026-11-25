@@ -1615,10 +1615,33 @@ bool TGix<TKey, TItem>::IsKeyDataEqual(const TGix<TKey, TItem>& OtherGix, const 
         TVec<TItem> OtherItemV; OtherItemSet->GetItemV(OtherItemV);
         EqualP = (ItemV == OtherItemV);
     } else {
-        // too large to fully materialize twice - compare count and the boundary items
-        EqualP = (Items == OtherItems) && (Items == 0 ||
+        // too large to fully materialize twice - compare count and the boundary items,
+        // with the source merged first, as CopyTo does before copying it
+        ItemSet->Def();
+        const int SrcItems = ItemSet->GetItems();
+        EqualP = (SrcItems == OtherItems) && (SrcItems == 0 ||
             ((ItemSet->GetItem(0) == OtherItemSet->GetItem(0)) &&
-             (ItemSet->GetItem(Items - 1) == OtherItemSet->GetItem(Items - 1))));
+             (ItemSet->GetItem(SrcItems - 1) == OtherItemSet->GetItem(SrcItems - 1))));
+        if (!EqualP && OtherItems < SrcItems) {
+            // a rebuilt gix drops the stale delete markers the source still carries in
+            // its child vectors (cancelled against their positives or dropped, see CopyTo):
+            // accept the shrinkage CopyTo accepts. The boundary items can then legitimately
+            // differ, so only the count is checked
+            struct TMarkerCountHandler {
+                const TGixItemHandler<TKey, TItem>* ItemHandler;
+                int MarkerCnt;
+                TMarkerCountHandler(const TGixItemHandler<TKey, TItem>* _ItemHandler):
+                    ItemHandler(_ItemHandler), MarkerCnt(0) {}
+                void operator()(const TVec<TItem>& ItemV) {
+                    for (int ItemN = 0; ItemN < ItemV.Len(); ItemN++) {
+                        if (ItemHandler->IsDeleteMarker(ItemV[ItemN])) { MarkerCnt++; }
+                    }
+                }
+            };
+            TMarkerCountHandler Handler(ItemHandler);
+            ItemSet->GetItemV(Handler);
+            EqualP = (OtherItems >= SrcItems - 2 * Handler.MarkerCnt);
+        }
     }
     // release both itemsets so verification does not grow the caches
     DropFromCache(Key);

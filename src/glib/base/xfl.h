@@ -152,6 +152,10 @@ private:
 	bool SeparateFilesForEachDay;
 	bool FlushEachWrite;
 	TStr LastLogDate;
+	// one notifier is written from several threads (the loggers that own it are shared):
+	// held for the per-day file switch and for every write. Recursive in case something
+	// that runs during a write (e.g. an assert handler) writes to this notifier again
+	std::recursive_mutex FileMx;
 public:
 	TFileNotify(const TStr& _FileName, const bool& _AddTimeStamp = true, const bool& _SeparateFilesForEachDay = false, const bool& _FlushEachWrite = false);
 	static PNotify New(const TStr& FileName, const bool& AddTimeStamp = true, const bool& SeparateFilesForEachDay = false, const bool& FlushEachWrite = false) {

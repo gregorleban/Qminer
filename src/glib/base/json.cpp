@@ -51,8 +51,9 @@ void TJsonVal::AddToObj(const PJsonVal &Val)
 
 void TJsonVal::AddToObj(const TStr &KeyNm, const PJsonVal &Val)
 {
+    // an empty key is valid JSON ({"": 1}) - rejecting it here failed the
+    // whole document in the parser
     EAssert(JsonValType == jvtObj);
-    EAssert(KeyNm != "");
     KeyValH.AddDat(KeyNm, Val);
 }
 
@@ -89,7 +90,10 @@ PJsonVal TJsonVal::NewArr(const TUInt64V &IntV)
 {
     PJsonVal Val = TJsonVal::NewArr();
     for (int IntN = 0; IntN < IntV.Len(); IntN++) {
-        Val->AddToArr(TJsonVal::NewNum((double)IntV[IntN]));
+        // exact - a double rounds values above 2^53
+        PJsonVal NumVal = TJsonVal::New();
+        NumVal->PutExactUInt64Num(IntV[IntN]);
+        Val->AddToArr(NumVal);
     }
     return Val;
 }
@@ -159,6 +163,23 @@ TTm TJsonVal::GetTm() const
     else {
         return TTm::GetTmFromMSecs(TTm::GetWinMSecsFromUnixMSecs(GetInt64()));
     }
+}
+
+int64 TJsonVal::GetInt64FromNum(const double &Num)
+{
+    if (TFlt::IsNan(Num)) { return 0; }
+    if (Num >= 9223372036854775808.0) { return TInt64::Mx; } // 2^63
+    if (Num < -9223372036854775808.0) { return TInt64::Mn; }
+    return (int64)Num;
+}
+
+uint64 TJsonVal::GetUInt64FromNum(const double &Num)
+{
+    if (TFlt::IsNan(Num)) { return 0; }
+    if (Num >= 18446744073709551616.0) { return TUInt64::Mx; } // 2^64
+    // cast directly when >= 0 (through int64 a huge value overflowed); negative
+    // values keep wrapping around like the int64 they were cast through
+    return (Num >= 0) ? (uint64)Num : (uint64)GetInt64FromNum(Num);
 }
 
 void TJsonVal::GetArrNumV(TFltV &FltV) const
@@ -396,10 +417,25 @@ uint64 TJsonVal::GetMemUsed() const
            TMemUtils::GetExtraMemberSize(KeyValH);
 }
 
+namespace {
+// nesting cap of the parser: every level costs a stack frame here (and in the
+// serializer and the destructors), and a deep enough [[[[... overflowed the
+// stack - a crash no catch handles. Real documents nest a few dozen levels
+const int JsonMxNestDepth = 512;
+} // namespace
+
 PJsonVal TJsonVal::GetValFromLx(TILx &Lx)
+{
+    return GetValFromLx(Lx, 0);
+}
+
+PJsonVal TJsonVal::GetValFromLx(TILx &Lx, const int &Depth)
 {
     static TFSet ValExpect =
         TFSet() | syIdStr | syFlt | syQStr | syLBracket | syLBrace | syRBracket;
+    if (Depth > JsonMxNestDepth) {
+        TExcept::Throw(TStr::Fmt("JSON nested deeper than %d levels.", JsonMxNestDepth));
+    }
     PJsonVal Val = TJsonVal::New();
     if ((Lx.Sym == syIdStr) && (Lx.Str == "null")) {
         Val->PutNull();
@@ -414,8 +450,9 @@ PJsonVal TJsonVal::GetValFromLx(TILx &Lx)
         Lx.GetSym();
     }
     else if (Lx.Sym == syFlt) {
-        // integer tokens carry an exact int64 sidecar - preserves ids above 2^53
+        // integer tokens carry an exact int64/uint64 sidecar - preserves ids above 2^53
         if (Lx.FltIsIntP) { Val->PutExactIntNum(Lx.FltInt64); }
+        else if (Lx.FltIsUInt64P) { Val->PutExactUInt64Num(Lx.FltUInt64); }
         else { Val->PutNum(Lx.Flt); }
         Lx.GetSym();
     }
@@ -429,7 +466,7 @@ PJsonVal TJsonVal::GetValFromLx(TILx &Lx)
         if (Lx.Sym != syRBracket) {
             forever
             {
-                PJsonVal SubVal = TJsonVal::GetValFromLx(Lx);
+                PJsonVal SubVal = TJsonVal::GetValFromLx(Lx, Depth + 1);
                 Val->AddToArr(SubVal);
                 if (Lx.Sym == syComma) {
                     Lx.GetSym(ValExpect);
@@ -453,7 +490,7 @@ PJsonVal TJsonVal::GetValFromLx(TILx &Lx)
                 TStr SubKey = Lx.Str;
                 Lx.GetSym(syColon);
                 Lx.GetSym(ValExpect);
-                PJsonVal SubVal = TJsonVal::GetValFromLx(Lx);
+                PJsonVal SubVal = TJsonVal::GetValFromLx(Lx, Depth + 1);
                 Val->AddToObj(SubKey, SubVal);
                 if (Lx.Sym == syComma) {
                     Lx.GetSym(TFSet() | syQStr);
@@ -568,8 +605,12 @@ void TJsonVal::AddEscapeChAFromStr(const TStr &Str, TChA &ChA)
         ChN += Extra + 1;
         if (UCh <= 0xFFFF) {
             AddJsonUEsc(ChA, UCh);
+        } else if (UCh > 0x10FFFF) {
+            // lead bytes F4 90.. to F7 decode past the last codepoint; nothing
+            // validates stored text, so throwing here failed every response
+            // that included such a string
+            AddJsonUEsc(ChA, 0xFFFD);
         } else {
-            EAssertR(UCh <= 0x10FFFF, "Unable to JSON encode character U+" + TInt::GetStr(UCh));
             // U+10000 .. U+10FFFF as a surrogate pair
             AddJsonUEsc(ChA, 0xD800 + ((UCh - 0x010000) >> 10));
             AddJsonUEsc(ChA, 0xDC00 + ((UCh - 0x010000) & 0x3FF));
@@ -600,12 +641,14 @@ void TJsonVal::GetChAFromVal(const PJsonVal &Val, TChA &ChA)
         }
         break;
     case jvtNum:
-        if (TFlt::IsNan(Val->GetNum())) {
+        if (!TFlt::IsNum(Val->GetNum())) {
+            // NaN and +-inf have no JSON form (a bare inf made the output unparsable)
             ChA += "null";
         }
         else if (Val->IsExactInt()) {
             // print parsed integers exactly - %.16g would round ids above 2^53
-            ChA += TInt64::GetStr(Val->GetInt64());
+            if (Val->ExactUIntP) { ChA += TUInt64::GetStr(Val->GetUInt64()); }
+            else { ChA += TInt64::GetStr(Val->GetInt64()); }
         }
         else {
             ChA += TStr::Fmt("%.16g", Val->GetNum());

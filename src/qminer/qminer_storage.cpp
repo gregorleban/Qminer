@@ -667,6 +667,10 @@ void TInMemStorage::GetVal(const uint64& ValId, TMem& Val) const {
 }
 
 uint64 TInMemStorage::AddVal(const TMem& Val) {
+    // with lazy loading the last block may not be loaded yet: SaveRec writes back
+    // the whole block, so its stored values must be loaded before the block is
+    // extended (LoadRec also cannot read a block that has grown past its blob)
+    if (ValV.Len() % BlockSize != 0) { LoadRec(ValV.Len() - 1); }
     uint64 res = ValV.Add(Val);
     DirtyV.Add(isdfNew);
     if (ValV.Len() % BlockSize == 1) {
@@ -677,6 +681,9 @@ uint64 TInMemStorage::AddVal(const TMem& Val) {
 
 void TInMemStorage::SetVal(const uint64& ValId, const TMem& Val) {
     AssertReadOnly();
+    // load the value's block first (lazy loading): SaveRec writes back the whole
+    // block and would save its never-loaded values blank
+    LoadRec(ValId - FirstValOffsetMem);
     ValV[ValId - FirstValOffsetMem] = Val;
     uchar& flag = DirtyV[ValId - FirstValOffsetMem];
     if (flag == isdfNew) { } // new remains new
@@ -1229,6 +1236,12 @@ void TRecSerializator::GetToastBlobPtOffsets(const TMemBase& RecMem, TIntV& Offs
 
 /// Check if given field value is currently TOAST-ed and delete it
 void TRecSerializator::CheckToastDel(const TMemBase& InRecMem, const TFieldSerialDesc& FieldSerialDesc) {
+    GetToastPt(InRecMem, FieldSerialDesc, ToastPtToDel);
+}
+
+/// Add the TOAST pointer of the field's current value to ToastPtV, when it is TOAST-ed
+void TRecSerializator::GetToastPt(const TMemBase& InRecMem, const TFieldSerialDesc& FieldSerialDesc,
+        TVec<TPgBlobPt>& ToastPtV) const {
     if (UseToast && !FieldSerialDesc.FixedPartP) {
         if (!IsFieldNull(InRecMem, FieldSerialDesc.FieldId)) {
             char* Bf = GetLocationVar(InRecMem, FieldSerialDesc);
@@ -1237,7 +1250,7 @@ void TRecSerializator::CheckToastDel(const TMemBase& InRecMem, const TFieldSeria
                 Bf++;
                 TPgBlobPt Pt;
                 Pt = *((TPgBlobPt*)Bf);
-                ToastPtToDel.Add(Pt);
+                ToastPtV.Add(Pt);
             }
         }
     }
@@ -1806,7 +1819,8 @@ void TRecSerializator::SerializeUpdateInPlace(const PJsonVal& RecVal,
 }
 
 void TRecSerializator::SerializeUpdate(const PJsonVal& RecVal, const TMemBase& InRecMem,
-        TMem& OutRecMem, const TWPt<TStore>& Store, TIntSet& ChangedFieldIdSet) {
+        TMem& OutRecMem, const TWPt<TStore>& Store, TIntSet& ChangedFieldIdSet,
+        TVec<TPgBlobPt>& OldToastPtV) {
 
     // split to fixed and variable parts
     TMem FixedMem; TMOut VarSOut; ExtractFixedMem(InRecMem, FixedMem);
@@ -1825,6 +1839,10 @@ void TRecSerializator::SerializeUpdate(const PJsonVal& RecVal, const TMemBase& I
                 CopyFieldVar(InRecMem, FixedMem, VarSOut, FieldSerialDesc);
             }
         } else {
+            // the old value is replaced (also when set to null): hand its TOAST to the
+            // caller, which frees it once the new record is stored - freeing it here
+            // would lose it for good if a later field throws and the update is dropped
+            GetToastPt(InRecMem, FieldSerialDesc, OldToastPtV);
             // new value, must update
             PJsonVal JsonVal = RecVal->GetObjKey(FieldName);
             if (JsonVal->IsNull()) {
@@ -3207,6 +3225,19 @@ const TRecSerializator* TStoreImpl::GetFieldSerializator(const int &FieldId) con
     return GetSerializator(FieldLocV[FieldId]);
 }
 
+/// Point a primary field map at a record's key after UpdateRec stored the record.
+/// The old key is removed only when the update changed it and it still names
+/// this record (an unchanged key, the usual upsert, leaves the map as it was)
+template <class TKey, class THashFunc>
+static void UpdatePrimaryKey(THash<TKey, TUInt64, THashFunc>& PrimaryIdH, const uint64& RecId,
+        const TKey& OldKey, const TKey& NewKey) {
+    TUInt64 OldKeyRecId;
+    if (!(OldKey == NewKey) && PrimaryIdH.IsKeyGetDat(OldKey, OldKeyRecId) && OldKeyRecId.Val == RecId) {
+        PrimaryIdH.DelKey(OldKey);
+    }
+    PrimaryIdH.AddDat(NewKey) = RecId;
+}
+
 void TStoreImpl::SetPrimaryField(const uint64& RecId) {
     MetaDirtyP = true;
     if (PrimaryFieldType == oftStr) {
@@ -3294,6 +3325,29 @@ void TStoreImpl::DelPrimaryFieldMSecs(const uint64& RecId, const uint64& MSecs) 
     Assert(PrimaryTmMSecsIdH.GetDat(MSecs) == RecId);
     PrimaryTmMSecsIdH.DelIfKey(MSecs);
     MetaDirtyP = true;
+}
+
+void TStoreImpl::UpdatePrimaryField(const uint64& RecId, const TRecSerializator& Serializator,
+        const TMemBase& OldRecMem, const TMemBase& NewRecMem) {
+    MetaDirtyP = true;
+    if (PrimaryFieldType == oftStr) {
+        UpdatePrimaryKey(PrimaryStrIdH, RecId, Serializator.GetFieldStr(OldRecMem, PrimaryFieldId),
+            Serializator.GetFieldStr(NewRecMem, PrimaryFieldId));
+    } else if (PrimaryFieldType == oftInt) {
+        UpdatePrimaryKey(PrimaryIntIdH, RecId, TInt(Serializator.GetFieldInt(OldRecMem, PrimaryFieldId)),
+            TInt(Serializator.GetFieldInt(NewRecMem, PrimaryFieldId)));
+    } else if (PrimaryFieldType == oftUInt64) {
+        UpdatePrimaryKey(PrimaryUInt64IdH, RecId, TUInt64(Serializator.GetFieldUInt64(OldRecMem, PrimaryFieldId)),
+            TUInt64(Serializator.GetFieldUInt64(NewRecMem, PrimaryFieldId)));
+    } else if (PrimaryFieldType == oftFlt) {
+        UpdatePrimaryKey(PrimaryFltIdH, RecId, TFlt(Serializator.GetFieldFlt(OldRecMem, PrimaryFieldId)),
+            TFlt(Serializator.GetFieldFlt(NewRecMem, PrimaryFieldId)));
+    } else if (PrimaryFieldType == oftTm) {
+        UpdatePrimaryKey(PrimaryTmMSecsIdH, RecId, TUInt64(Serializator.GetFieldTmMSecs(OldRecMem, PrimaryFieldId)),
+            TUInt64(Serializator.GetFieldTmMSecs(NewRecMem, PrimaryFieldId)));
+    } else {
+        EAssertR(false, "Unsupported primary-field type");
+    }
 }
 
 void TStoreImpl::InitFromSchema(const TStoreSchema& StoreSchema) {
@@ -3504,20 +3558,19 @@ PStoreIter TStoreImpl::BackwardIter() const {
 }
 
 uint64 TStoreImpl::AddRec(const PJsonVal& RecVal, const bool& TriggerEvents) {
+    // existing record the JSON refers to (by record id or primary key). It is
+    // updated after the try block, so update errors reach the caller instead of
+    // being logged as parse errors behind a TUInt64::Mx return value
+    uint64 ExistingRecId = TUInt64::Mx;
     // check if we are given reference to existing record
     try {
         // parse out record id, if referred directly
         {
             const uint64 RecId = TStore::GetRecId(RecVal);
-            if (IsRecId(RecId)) {
-                // check if we have anything more than record identifier, which would require calling UpdateRec
-                if (RecVal->GetObjKeys() > 1) { UpdateRec(RecId, RecVal); }
-                // return named record
-                return RecId;
-            }
+            if (IsRecId(RecId)) { ExistingRecId = RecId; }
         }
         // check if we have a primary field
-        if (IsPrimaryField()) {
+        if (ExistingRecId == TUInt64::Mx && IsPrimaryField()) {
             uint64 PrimaryRecId = TUInt64::Mx;
             // primary field cannot be nullable, so we must have it
             const TStr& PrimaryField = GetFieldNm(PrimaryFieldId);
@@ -3551,19 +3604,20 @@ uint64 TStoreImpl::AddRec(const PJsonVal& RecVal, const bool& TriggerEvents) {
             } else {
                 EAssertR(false, "Unsupported primary-field type");
             }
-            // check if we found primary field with existing value
-            if (PrimaryRecId != TUInt64::Mx) {
-                // check if we have anything more than primary field, which would require redirect to UpdateRec
-                if (RecVal->GetObjKeys() > 1) { UpdateRec(PrimaryRecId, RecVal); }
-                // return id of named record
-                return PrimaryRecId;
-            }
+            // record with the existing primary value (TUInt64::Mx when there is none)
+            ExistingRecId = PrimaryRecId;
         }
     } catch (const PExcept& Except) {
         // error parsing, report error and return nothing
         ErrorLog("[TStoreImpl::AddRec] Error parsing out reference to existing record:");
         ErrorLog(Except->GetMsgStr());
         return TUInt64::Mx;
+    }
+    if (ExistingRecId != TUInt64::Mx) {
+        // check if we have anything more than record identifier or primary field, which would require calling UpdateRec
+        if (RecVal->GetObjKeys() > 1) { UpdateRec(ExistingRecId, RecVal); }
+        // return id of the existing record
+        return ExistingRecId;
     }
 
     // add the system "inserted_at" field only when the store actually has it
@@ -3632,15 +3686,25 @@ void TStoreImpl::UpdateRec(const uint64& RecId, const PJsonVal& RecVal) {
             PrimaryP = PrimaryP || (FieldId == PrimaryFieldId);
         }
     }
-    // remove old primary field
-    if (PrimaryP) { DelPrimaryField(RecId); }
+    // serialize both sections before changing the stored records, the indexes or
+    // the primary map, so a failed update (e.g. a mistyped JSON value) leaves the
+    // record and its primary-map entry as they were
+    TMem CacheOldRecMem, CacheNewRecMem; TIntSet CacheChangedFieldIdSet;
+    TMem MemOldRecMem, MemNewRecMem; TIntSet MemChangedFieldIdSet;
+    // stays empty: this store does not TOAST
+    TVec<TPgBlobPt> OldToastPtV;
+    if (CacheP) {
+        DataCache.GetVal(RecId, CacheOldRecMem);
+        SerializatorCache->SerializeUpdate(RecVal, CacheOldRecMem,
+            CacheNewRecMem, this, CacheChangedFieldIdSet, OldToastPtV);
+    }
+    if (MemP) {
+        DataMem.GetVal(RecId, MemOldRecMem);
+        SerializatorMem->SerializeUpdate(RecVal, MemOldRecMem,
+            MemNewRecMem, this, MemChangedFieldIdSet, OldToastPtV);
+    }
     // update disk serialization when necessary
     if (CacheP) {
-        // update serialization
-        TMem CacheOldRecMem; DataCache.GetVal(RecId, CacheOldRecMem);
-        TMem CacheNewRecMem; TIntSet CacheChangedFieldIdSet;
-        SerializatorCache->SerializeUpdate(RecVal, CacheOldRecMem,
-            CacheNewRecMem, this, CacheChangedFieldIdSet);
         // update the stored serializations with new values
         DataCache.SetVal(RecId, CacheNewRecMem);
         // update indexes pointing to the record
@@ -3648,18 +3712,19 @@ void TStoreImpl::UpdateRec(const uint64& RecId, const PJsonVal& RecVal) {
     }
     // update in-memory serialization when necessary
     if (MemP) {
-        // update serialization
-        TMem MemOldRecMem; DataMem.GetVal(RecId, MemOldRecMem);
-        TMem MemNewRecMem; TIntSet MemChangedFieldIdSet;
-        SerializatorMem->SerializeUpdate(RecVal, MemOldRecMem,
-            MemNewRecMem, this, MemChangedFieldIdSet);
         // update the stored serializations with new values
         DataMem.SetVal(RecId, MemNewRecMem);
         // update indexes pointing to the record
         RecIndexer.UpdateRec(MemOldRecMem, MemNewRecMem, RecId, MemChangedFieldIdSet, *SerializatorMem);
     }
     // check if primary key changed and update the mapping
-    if (PrimaryP) { SetPrimaryField(RecId); }
+    if (PrimaryP) {
+        if (FieldLocV[PrimaryFieldId] == slDisk) {
+            UpdatePrimaryField(RecId, *SerializatorCache, CacheOldRecMem, CacheNewRecMem);
+        } else {
+            UpdatePrimaryField(RecId, *SerializatorMem, MemOldRecMem, MemNewRecMem);
+        }
+    }
     // call update triggers
     OnUpdate(RecId);
 }
@@ -4358,20 +4423,20 @@ void TStoreImpl::RunVerificationForRecord(const uint64& RecId) {
 
 template <class TRecPtMap>
 uint64 TStorePbBlobT<TRecPtMap>::AddRec(const PJsonVal& RecVal, const bool& TriggerEvents) {
-    PgBfWriteVersion++; // invalidate the GetPgBf per-record memo// check if we are given reference to existing record
+    PgBfWriteVersion++; // invalidate the GetPgBf per-record memo
+    // existing record the JSON refers to (by record id or primary key). It is
+    // updated after the try block, so update errors reach the caller instead of
+    // being logged as parse errors behind a TUInt64::Mx return value
+    uint64 ExistingRecId = TUInt64::Mx;
+    // check if we are given reference to existing record
     try {
         // parse out record id, if referred directly
         {
             const uint64 RecId = TStore::GetRecId(RecVal);
-            if (IsRecId(RecId)) {
-                // check if we have anything more than record identifier, which would require calling UpdateRec
-                if (RecVal->GetObjKeys() > 1) { UpdateRec(RecId, RecVal); }
-                // return named record
-                return RecId;
-            }
+            if (IsRecId(RecId)) { ExistingRecId = RecId; }
         }
         // check if we have a primary field
-        if (IsPrimaryField()) {
+        if (ExistingRecId == TUInt64::Mx && IsPrimaryField()) {
             uint64 PrimaryRecId = TUInt64::Mx;
             // primary field cannot be nullable, so we must have it
             const TStr& PrimaryField = GetFieldNm(PrimaryFieldId);
@@ -4409,19 +4474,20 @@ uint64 TStorePbBlobT<TRecPtMap>::AddRec(const PJsonVal& RecVal, const bool& Trig
             } else {
                 EAssertR(false, "Unsupported primary-field type");
             }
-            // check if we found primary field with existing value
-            if (PrimaryRecId != TUInt64::Mx) {
-                // check if we have anything more than primary field, which would require redirect to UpdateRec
-                if (RecVal->GetObjKeys() > 1) { UpdateRec(PrimaryRecId, RecVal); }
-                // return id of named record
-                return PrimaryRecId;
-            }
+            // record with the existing primary value (TUInt64::Mx when there is none)
+            ExistingRecId = PrimaryRecId;
         }
     } catch (const PExcept& Except) {
         // error parsing, report error and return nothing
         ErrorLog("[TStoreImpl::AddRec] Error parsing out reference to existing record:");
         ErrorLog(Except->GetMsgStr());
         return TUInt64::Mx;
+    }
+    if (ExistingRecId != TUInt64::Mx) {
+        // check if we have anything more than record identifier or primary field, which would require calling UpdateRec
+        if (RecVal->GetObjKeys() > 1) { UpdateRec(ExistingRecId, RecVal); }
+        // return id of the existing record
+        return ExistingRecId;
     }
 
     // add the system "inserted_at" field only when the store actually has it
@@ -4514,83 +4580,92 @@ void TStorePbBlobT<TRecPtMap>::UpdateRec(const uint64& RecId, const PJsonVal& Re
             KeyP = KeyP || RecIndexer.IsFieldIndexKey(FieldId);
         }
     }
-    // remove old primary field
-    if (PrimaryP) { DelPrimaryField(RecId); }
+    // Serialize both sections before touching any index, page or the primary map,
+    // so a failed update (e.g. a mistyped JSON value) leaves the record and its
+    // primary-map entry as they were. The serializators work on copies of the old
+    // records: TOAST-ing a value writes to DataBlob, which can evict or compact
+    // the page an old record lives on
+    const bool CacheFullP = CacheVarP || KeyP, MemFullP = MemVarP || KeyP;
+    TPgBlobPt CachePt, MemPt;
+    TMem CacheOldRecMem, CacheNewRecMem; TIntSet CacheChangedFieldIdSet;
+    TMem MemOldRecMem, MemNewRecMem; TIntSet MemChangedFieldIdSet;
+    // TOAST-ed values the update replaces, freed once the new records are stored
+    TVec<TPgBlobPt> OldToastPtV;
+    if (CacheP) {
+        CachePt = RecIdBlobPtH.GetDat(RecId);
+        CacheOldRecMem.Copy(DataBlob->GetMemBase(CachePt));
+        if (CacheFullP) {
+            // variable fields changed, so we need to serialize whole record
+            SerializatorCache->SerializeUpdate(RecVal, CacheOldRecMem,
+                CacheNewRecMem, this, CacheChangedFieldIdSet, OldToastPtV);
+        } else {
+            // nice, all changes can be done in-place (same length), no index changes.
+            // Done on a copy too: it can throw half-way through the fields
+            CacheNewRecMem.Copy(CacheOldRecMem);
+            SerializatorCache->SerializeUpdateInPlace(RecVal,
+                TThinMIn(CacheNewRecMem.GetBf(), CacheNewRecMem.Len()), this, CacheChangedFieldIdSet);
+        }
+    }
+    if (MemP) {
+        MemPt = RecIdBlobPtHMem.GetDat(RecId);
+        MemOldRecMem.Copy(DataMem->GetMemBase(MemPt));
+        if (MemFullP) {
+            // variable fields changed, so we need to serialize whole record
+            SerializatorMem->SerializeUpdate(RecVal, MemOldRecMem,
+                MemNewRecMem, this, MemChangedFieldIdSet, OldToastPtV);
+        } else {
+            // in-place update, on a copy (see above)
+            MemNewRecMem.Copy(MemOldRecMem);
+            SerializatorMem->SerializeUpdateInPlace(RecVal,
+                TThinMIn(MemNewRecMem.GetBf(), MemNewRecMem.Len()), this, MemChangedFieldIdSet);
+        }
+    }
     // update disk serialization when necessary
     if (CacheP) {
-        // update serialization
-        TPgBlobPt Pt = RecIdBlobPtH.GetDat(RecId);
-        TThinMIn MIn = DataBlob->Get(Pt);
-
-        TIntSet CacheChangedFieldIdSet;
-        if (CacheVarP || KeyP) {
-            // variable fields changed, so we need to serialize whole record
-            TMem CacheNewRecMem;
-            TIntSet CacheChangedFieldIdSet;
-            TMemBase CacheOldRecMem = MIn.GetMemBase();
-
-            SerializatorCache->SerializeUpdate(RecVal, CacheOldRecMem,
-                CacheNewRecMem, this, CacheChangedFieldIdSet);
-
-            // update indexes pointing to the record
-            // NOTE: we have update rec here before calling Put, since it overrides the original data
+        // update indexes pointing to the record (an in-place update changes no indexed field)
+        if (CacheFullP) {
             RecIndexer.UpdateRec(CacheOldRecMem, CacheNewRecMem, RecId,
                 CacheChangedFieldIdSet, *SerializatorCache);
-
-            // update the stored serializations with new values
-            Pt = DataBlob->Put(CacheNewRecMem.GetBf(), CacheNewRecMem.Len(), Pt);
-            RecIdBlobPtH.AddDat(RecId, Pt);
-            // the record may have moved to another page - the persisted rec-id to
-            // blob-pointer map must be rewritten on close or it would keep pointing
-            // at the old, freed location
-            MetaDirtyP = true;
-        } else {
-            // nice, all changes can be done in-place, no index changes
-            SerializatorCache->SerializeUpdateInPlace(RecVal, MIn, this,
-                CacheChangedFieldIdSet);
-            DataBlob->SetDirty(Pt);
-            // an in-place update of a codebook string can add a codebook entry;
-            // the codebooks are saved with the store metadata, so it must be rewritten
-            MetaDirtyP = true;
         }
+        // update the stored serializations with new values
+        CachePt = DataBlob->Put(CacheNewRecMem.GetBf(), CacheNewRecMem.Len(), CachePt);
+        RecIdBlobPtH.AddDat(RecId, CachePt);
+        // the record may have moved, which leaves the GetPgBf memo pointing at its freed slot
+        PgBfWriteVersion++;
+        // the record may have moved to another page - the persisted rec-id to
+        // blob-pointer map must be rewritten on close or it would keep pointing
+        // at the old, freed location. An in-place update of a codebook string can
+        // add a codebook entry, and the codebooks are saved with the metadata too
+        MetaDirtyP = true;
     }
     // update in-memory serialization when necessary
     if (MemP) {
-        // update serialization
-        TPgBlobPt Pt = RecIdBlobPtHMem.GetDat(RecId);
-        TThinMIn MIn = DataMem->Get(Pt);
-
-        TIntSet ChangedFieldIdSet;
-        if (MemVarP || KeyP) {
-            // variable fields changed, so we need to serialize whole record
-            TMem NewRecMem;
-            TIntSet ChangedFieldIdSet;
-            TMemBase OldRecMem = MIn.GetMemBase();
-
-            SerializatorMem->SerializeUpdate(RecVal, OldRecMem,
-                NewRecMem, this, ChangedFieldIdSet);
-
-            // update indexes pointing to the record
-            // NOTE: we have update rec here before calling Put, since it overrides the original data
-            RecIndexer.UpdateRec(OldRecMem, NewRecMem, RecId,
-                ChangedFieldIdSet, *SerializatorMem);
-
-            // update the stored serializations with new values
-            Pt = DataMem->Put(NewRecMem.GetBf(), NewRecMem.Len(), Pt);
-            RecIdBlobPtHMem.AddDat(RecId, Pt);
-            // same as above - a moved record invalidates the persisted pointer map
-            MetaDirtyP = true;
-        } else {
-            // nice, all changes can be done in-place, no index changes
-            SerializatorMem->SerializeUpdateInPlace(RecVal, MIn, this,
-                ChangedFieldIdSet);
-            DataMem->SetDirty(Pt);
-            // same as above - the codebooks live in the saved metadata
-            MetaDirtyP = true;
+        // update indexes pointing to the record (an in-place update changes no indexed field)
+        if (MemFullP) {
+            RecIndexer.UpdateRec(MemOldRecMem, MemNewRecMem, RecId,
+                MemChangedFieldIdSet, *SerializatorMem);
         }
+        // update the stored serializations with new values
+        MemPt = DataMem->Put(MemNewRecMem.GetBf(), MemNewRecMem.Len(), MemPt);
+        RecIdBlobPtHMem.AddDat(RecId, MemPt);
+        // same as above - a moved record makes the memo stale
+        PgBfWriteVersion++;
+        // same as above - a moved record invalidates the persisted pointer map,
+        // and the codebooks live in the saved metadata
+        MetaDirtyP = true;
     }
     // check if primary key changed and update the mapping
-    if (PrimaryP) { SetPrimaryField(RecId); }
+    if (PrimaryP) {
+        if (FieldLocV[PrimaryFieldId] == slDisk) {
+            UpdatePrimaryField(RecId, *SerializatorCache, CacheOldRecMem, CacheNewRecMem);
+        } else {
+            UpdatePrimaryField(RecId, *SerializatorMem, MemOldRecMem, MemNewRecMem);
+        }
+    }
+    // free the replaced TOAST-ed values only now that no stored record uses them
+    for (int PtN = 0; PtN < OldToastPtV.Len(); PtN++) {
+        DelToastVal(OldToastPtV[PtN]);
+    }
     // call update triggers
     OnUpdate(RecId);
 }
@@ -5431,6 +5506,33 @@ void TStorePbBlobT<TRecPtMap>::DelPrimaryField(const uint64& RecId) {
         PrimaryFltIdH.DelIfKey(GetFieldFlt(RecId, PrimaryFieldId));
     } else if (PrimaryFieldType == oftTm) {
         PrimaryTmMSecsIdH.DelIfKey(GetFieldTmMSecs(RecId, PrimaryFieldId));
+    } else {
+        EAssertR(false, "Unsupported primary-field type");
+    }
+}
+
+/// Update primary field map after UpdateRec. The keys are read from the old and
+/// new serializations, not through GetPgBf - the record may have just moved
+template <class TRecPtMap>
+void TStorePbBlobT<TRecPtMap>::UpdatePrimaryField(const uint64& RecId, const TRecSerializator& Serializator,
+        const TMemBase& OldRecMem, const TMemBase& NewRecMem) {
+    // see SetPrimaryField - the primary map is saved only with dirty metadata
+    MetaDirtyP = true;
+    if (PrimaryFieldType == oftStr) {
+        UpdatePrimaryKey(PrimaryStrIdH, RecId, Serializator.GetFieldStr(OldRecMem, PrimaryFieldId),
+            Serializator.GetFieldStr(NewRecMem, PrimaryFieldId));
+    } else if (PrimaryFieldType == oftInt) {
+        UpdatePrimaryKey(PrimaryIntIdH, RecId, TInt(Serializator.GetFieldInt(OldRecMem, PrimaryFieldId)),
+            TInt(Serializator.GetFieldInt(NewRecMem, PrimaryFieldId)));
+    } else if (PrimaryFieldType == oftUInt64) {
+        UpdatePrimaryKey(PrimaryUInt64IdH, RecId, TUInt64(Serializator.GetFieldUInt64(OldRecMem, PrimaryFieldId)),
+            TUInt64(Serializator.GetFieldUInt64(NewRecMem, PrimaryFieldId)));
+    } else if (PrimaryFieldType == oftFlt) {
+        UpdatePrimaryKey(PrimaryFltIdH, RecId, TFlt(Serializator.GetFieldFlt(OldRecMem, PrimaryFieldId)),
+            TFlt(Serializator.GetFieldFlt(NewRecMem, PrimaryFieldId)));
+    } else if (PrimaryFieldType == oftTm) {
+        UpdatePrimaryKey(PrimaryTmMSecsIdH, RecId, TUInt64(Serializator.GetFieldTmMSecs(OldRecMem, PrimaryFieldId)),
+            TUInt64(Serializator.GetFieldTmMSecs(NewRecMem, PrimaryFieldId)));
     } else {
         EAssertR(false, "Unsupported primary-field type");
     }

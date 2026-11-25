@@ -537,6 +537,9 @@ private:
     void CheckToast(TMOut& SOut, const int& Offset);
     /// Check if given field value is currently TOAST-ed and delete it
     void CheckToastDel(const TMemBase& InRecMem, const TFieldSerialDesc& FieldSerialDesc);
+    /// Add the TOAST pointer of the field's current value to ToastPtV, when it is TOAST-ed
+    void GetToastPt(const TMemBase& InRecMem, const TFieldSerialDesc& FieldSerialDesc,
+        TVec<TPgBlobPt>& ToastPtV) const;
     /// Shared constructor body: lay out the serialization of the fields of
     /// FieldDescV (entry index == field id) whose schema placement matches
     /// TargetStorage
@@ -562,9 +565,11 @@ public:
 
     /// Serialize JSon object
     void Serialize(const PJsonVal& RecVal, TMem& RecMem, const TWPt<TStore>& Store);
-    /// Update existing serialization with updated fields from JSon object
+    /// Update existing serialization with updated fields from JSon object.
+    /// The TOAST pointers of the replaced values (also of fields set to null) are
+    /// added to OldToastPtV; the caller frees them once the new serialization is stored
     void SerializeUpdate(const PJsonVal& RecVal, const TMemBase& InRecMem, TMem& OutRecMem,
-        const TWPt<TStore>& Store, TIntSet& ChangedFieldIdSet);
+        const TWPt<TStore>& Store, TIntSet& ChangedFieldIdSet, TVec<TPgBlobPt>& OldToastPtV);
     /// Update existing serialization with updated fields from JSon object
     /// Allow only fixed-part fields
     void SerializeUpdateInPlace(const PJsonVal& RecVal,
@@ -1063,6 +1068,11 @@ private:
     void DelPrimaryFieldFlt(const uint64& RecId, const double& Flt);
     /// Delete primary field map for a given TTm value
     void DelPrimaryFieldMSecs(const uint64& RecId, const uint64& MSecs);
+    /// Point the primary field map at the record's key after UpdateRec stored it.
+    /// OldRecMem and NewRecMem are the old and new serialization of the section
+    /// holding the primary field; the old key is removed only when it changed
+    void UpdatePrimaryField(const uint64& RecId, const TRecSerializator& Serializator,
+        const TMemBase& OldRecMem, const TMemBase& NewRecMem);
     /// Transform Join name to it's corresponding field name
     TStr GetJoinFieldNm(const TStr& JoinNm) const { return JoinNm + "Id"; }
 
@@ -1680,6 +1690,11 @@ private:
     void DelPrimaryFieldFlt(const uint64& RecId, const double& Flt);
     /// Delete primary field map for a given TTm value
     void DelPrimaryFieldMSecs(const uint64& RecId, const uint64& MSecs);
+    /// Point the primary field map at the record's key after UpdateRec stored it.
+    /// OldRecMem and NewRecMem are the old and new serialization of the section
+    /// holding the primary field; the old key is removed only when it changed
+    void UpdatePrimaryField(const uint64& RecId, const TRecSerializator& Serializator,
+        const TMemBase& OldRecMem, const TMemBase& NewRecMem);
 
     // return the memory containig the field for the record and mark it as dirty
     TThinMIn GetEditableField(const uint64& RecId, const int& FieldId);

@@ -319,8 +319,8 @@ public:
     Bf=new char[(MxBfL=BfL=int(strlen(CStr)))+1]; strcpy(Bf, CStr);}
   TChA(const char* CStr, const int& StrLen) : MxBfL(StrLen), BfL(StrLen) {
     Bf=new char[StrLen+1]; strncpy(Bf, CStr, StrLen); Bf[StrLen]=0;}
-  TChA(const TChA& ChA){
-    Bf=new char[(MxBfL=ChA.MxBfL)+1]; BfL=ChA.BfL; strcpy(Bf, ChA.CStr());}
+  TChA(const TChA& ChA){ // memcpy: keeps the bytes after an embedded NUL that BfL counts
+    Bf=new char[(MxBfL=ChA.MxBfL)+1]; BfL=ChA.BfL; memcpy(Bf, ChA.CStr(), BfL+1);}
   TChA(const TStr& Str);
   TChA(const TMem& Mem){
     Bf=new char[(MxBfL=BfL=Mem.Len())+1]; Bf[MxBfL]=0;
@@ -661,7 +661,9 @@ public:
   /// Remove the StartStr if it occurs at the beginning of the string
   TStr TrimLeft(const TStr& StartStr) const { return StartsWith(StartStr) ? GetSubStrSafe(StartStr.Len()) : TStr(*this); }
   /// Remove the EndStr if it occurs at the end of the string
-  TStr TrimRight(const TStr& EndStr) const { return EndsWith(EndStr) ? GetSubStrSafe(0, Len() - EndStr.Len() - 1) : TStr(*this); }
+  /// (the whole string is special-cased: GetSubStrSafe reads an end index of -1 as the last char)
+  TStr TrimRight(const TStr& EndStr) const { return !EndsWith(EndStr) ? TStr(*this) :
+    EndStr.Len() == Len() ? TStr() : GetSubStrSafe(0, Len() - EndStr.Len() - 1); }
 
   /// Puts the contents to the left of LeftOfChN (exclusive) into LStr and the
   /// contents on the right of RightOfChN into RStr (exclusive)

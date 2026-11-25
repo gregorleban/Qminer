@@ -660,23 +660,41 @@ PRecSet TStore::GetRndRecs(const uint64& SampleSize) {
     return GetAllRecs()->GetSampleRecSet((int)SampleSize);
 }
 
+/// True when the frequency stored with the field join of RecId equals JoinFq,
+/// or when the join has no frequency field (so there is no frequency to change)
+static bool IsSameFieldJoinFq(const TStore& Store, const TJoinDesc& JoinDesc, const uint64& RecId, const int& JoinFq) {
+    const int JoinFqFieldId = JoinDesc.GetJoinFqFieldId();
+    return JoinFqFieldId < 0 || Store.GetFieldInt64Safe(RecId, JoinFqFieldId) == (int64)JoinFq;
+}
+
 void TStore::AddJoin(const int& JoinId, const uint64& RecId, const uint64 JoinRecId, const int& JoinFq) {
     const TJoinDesc& JoinDesc = GetJoinDesc(JoinId);
     // different handling for field and index joins
     if (JoinDesc.IsIndexJoin()) {
+        // an inverse field join tells whether this pair is joined already. The gix sums
+        // frequencies, so re-adding the pair with the same frequency (or with no frequency
+        // field to compare) must be a no-op, and a changed frequency must replace the old
+        // posting - removed here, before the new one is indexed
+        if (JoinDesc.IsInverseJoinId()) {
+            TWPt<TStore> JoinStore = JoinDesc.GetJoinStore(Base);
+            const TJoinDesc& InverseJoinDesc = JoinStore->GetJoinDesc(JoinDesc.GetInverseJoinId());
+            if (InverseJoinDesc.IsFieldJoin() && !JoinStore->IsFieldNull(JoinRecId, InverseJoinDesc.GetJoinRecFieldId()) &&
+                    JoinStore->GetFieldUInt64Safe(JoinRecId, InverseJoinDesc.GetJoinRecFieldId()) == RecId) {
+                if (IsSameFieldJoinFq(*JoinStore, InverseJoinDesc, JoinRecId, JoinFq)) { return; }
+                JoinStore->DelJoin(InverseJoinDesc.GetJoinId(), JoinRecId, RecId, TInt::Mx);
+            }
+        }
         Index->IndexJoin(this, JoinId, RecId, JoinRecId, JoinFq);
     } else if (JoinDesc.IsFieldJoin()) {
         if (!IsFieldNull(RecId, JoinDesc.GetJoinRecFieldId())) {
             const uint64 ExistingJoinRecId = GetFieldUInt64Safe(RecId, JoinDesc.GetJoinRecFieldId());
-            // if we have an existing join and the target record is different
-            // then we first have to remove the existing join
-            if (ExistingJoinRecId != JoinRecId) {
-                int Fq = 1;
-                if (JoinDesc.GetJoinFqFieldId() >= 0) {
-                    Fq = (int)GetFieldInt64Safe(RecId, JoinDesc.GetJoinFqFieldId());
-                }
-                DelJoin(JoinDesc.GetJoinId(), RecId, ExistingJoinRecId, Fq);
-            }
+            // re-adding the current target with the same frequency (or without a frequency
+            // field) changes nothing; carrying on would sum the inverse index posting twice
+            if (ExistingJoinRecId == JoinRecId && IsSameFieldJoinFq(*this, JoinDesc, RecId, JoinFq)) { return; }
+            // otherwise remove the existing join first, also when only the frequency changed.
+            // TInt::Mx deletes the inverse index posting fully: without a frequency field we
+            // don't know the frequency it was indexed with
+            DelJoin(JoinDesc.GetJoinId(), RecId, ExistingJoinRecId, TInt::Mx);
         }
         SetFieldUInt64Safe(RecId, JoinDesc.GetJoinRecFieldId(), JoinRecId);
         if (JoinDesc.GetJoinFqFieldId() >= 0) {
@@ -698,13 +716,10 @@ void TStore::AddJoin(const int& JoinId, const uint64& RecId, const uint64 JoinRe
                 // start by finding to which item does JoinRecId currently point to
                 const uint64 ExistingJoinRecId = JoinStore->GetFieldUInt64Safe(JoinRecId, InverseJoinDesc.GetJoinRecFieldId());
                 // if ExistingJoinRecId is a valid record and is different than RecId
-                // then we have to delete the join first, before setting new values
+                // then we have to delete the join first, before setting new values.
+                // TInt::Mx deletes the index posting fully (see the field join above)
                 if (ExistingJoinRecId != RecId) {
-                    int Fq = 1;
-                    if (InverseJoinDesc.GetJoinFqFieldId()>=0) {
-                        Fq = (int)JoinStore->GetFieldInt64Safe(JoinRecId, InverseJoinDesc.GetJoinFqFieldId());
-                    }
-                    JoinStore->DelJoin(InverseJoinDesc.GetJoinId(), JoinRecId, ExistingJoinRecId, Fq);
+                    JoinStore->DelJoin(InverseJoinDesc.GetJoinId(), JoinRecId, ExistingJoinRecId, TInt::Mx);
                 }
             }
             JoinStore->SetFieldUInt64Safe(JoinRecId, InverseJoinDesc.GetJoinRecFieldId(), RecId);
@@ -1221,7 +1236,8 @@ int TStore::GetFieldJoinFq(const uint64& RecId, const TJoinDesc& JoinDesc) {
     // get join weight
     const int JoinFqFieldId = JoinDesc.GetJoinFqFieldId();
     int JoinRecFq = 1;
-    if (JoinFqFieldId > 0) {
+    // -1 means no frequency field; field id 0 is a valid one
+    if (JoinFqFieldId >= 0) {
         const TRec Rec = GetRec(RecId);
         JoinRecFq = Rec.GetFieldIntSafe(JoinFqFieldId);
     }
@@ -2304,7 +2320,8 @@ int TRec::GetFieldJoinFq(const TJoinDesc& JoinDesc) const {
     // get join weight
     const int JoinFqFieldId = JoinDesc.GetJoinFqFieldId();
     int JoinRecFq = 1;
-    if (JoinFqFieldId > 0) {
+    // -1 means no frequency field; field id 0 is a valid one
+    if (JoinFqFieldId >= 0) {
         JoinRecFq = GetFieldIntSafe(JoinFqFieldId);
     }
     return JoinRecFq;
@@ -3556,8 +3573,9 @@ void TRecSet::GetSampleRecIdV(const int& SampleSize,
         SampleRecIdFqV = RecIdFqV;
     } else if (FqSampleP) {
         // Weighted random sampling with a reservoir
-        // we keep current top candidates in a heap
-        THeap<TFltIntKd> TopWgtRecN(SampleSize);
+        // we keep current top candidates in a min-heap (TGtr), so the top is the
+        // weakest candidate and the one to evict (the default TLss is a max-heap)
+        THeap<TFltIntKd, TGtr<TFltIntKd> > TopWgtRecN(SampleSize);
         // function for scoring each element according to its weight
         TRnd Rnd(1);
         auto ScoreFun = [&Rnd](const int& Wgt) {
@@ -3595,7 +3613,8 @@ void TRecSet::GetSampleRecIdV(const int& SampleSize,
         // randomly replace existing elements with new ones
         TRnd Rnd(1); const double _SampleSize = (double)SampleSize;
         for (int RecN = SampleSize; RecN < GetRecs(); RecN++) {
-            const double Ratio = _SampleSize / (double)RecN;
+            // RecN is 0-based, so this is element RecN+1: keep it with probability k/(RecN+1)
+            const double Ratio = _SampleSize / (double)(RecN + 1);
             // check if we should replace existing element
             if (Rnd.GetUniDev() < Ratio) {
                 SampleRecIdFqV[Rnd.GetUniDevInt(SampleSize)] = RecIdFqV[RecN];
@@ -4286,8 +4305,11 @@ void TIndexWordVoc::GetAllGreaterById(const uint64& StartWordId, TUInt64V& AllGr
 }
 
 void TIndexWordVoc::GetAllGreaterByStr(const uint64& StartWordId, TUInt64V& AllGreaterV) {
+    GetAllGreaterByStr(WordH.GetKey((int)StartWordId), AllGreaterV);
+}
+
+void TIndexWordVoc::GetAllGreaterByStr(const TStr& StartWordStr, TUInt64V& AllGreaterV) {
     AllGreaterV.Clr();
-    TStr StartWordStr = WordH.GetKey((int)StartWordId);
     int WordId = WordH.FFirstKeyId();
     while (WordH.FNextKeyId(WordId)) {
         TStr WordStr = WordH.GetKey(WordId);
@@ -4298,8 +4320,11 @@ void TIndexWordVoc::GetAllGreaterByStr(const uint64& StartWordId, TUInt64V& AllG
 }
 
 void TIndexWordVoc::GetAllGreaterByFlt(const uint64& StartWordId, TUInt64V& AllGreaterV) {
+    GetAllGreaterByFlt(WordH.GetKey((int)StartWordId), AllGreaterV);
+}
+
+void TIndexWordVoc::GetAllGreaterByFlt(const TStr& StartWordStr, TUInt64V& AllGreaterV) {
     AllGreaterV.Clr();
-    TStr StartWordStr = WordH.GetKey((int)StartWordId);
     TFlt StartWordFlt = StartWordStr.GetFlt();
     int WordId = WordH.FFirstKeyId();
     while (WordH.FNextKeyId(WordId)) {
@@ -4322,7 +4347,10 @@ void TIndexWordVoc::GetAllLessById(const uint64& StartWordId, TUInt64V& AllLessV
 }
 
 void TIndexWordVoc::GetAllLessByStr(const uint64& StartWordId, TUInt64V& AllLessV) {
-    TStr StartWordStr = WordH.GetKey((int)StartWordId);
+    GetAllLessByStr(WordH.GetKey((int)StartWordId), AllLessV);
+}
+
+void TIndexWordVoc::GetAllLessByStr(const TStr& StartWordStr, TUInt64V& AllLessV) {
     int WordId = WordH.FFirstKeyId();
     while (WordH.FNextKeyId(WordId)) {
         TStr WordStr = WordH.GetKey(WordId);
@@ -4333,7 +4361,10 @@ void TIndexWordVoc::GetAllLessByStr(const uint64& StartWordId, TUInt64V& AllLess
 }
 
 void TIndexWordVoc::GetAllLessByFlt(const uint64& StartWordId, TUInt64V& AllLessV) {
-    TStr StartWordStr = WordH.GetKey((int)StartWordId);
+    GetAllLessByFlt(WordH.GetKey((int)StartWordId), AllLessV);
+}
+
+void TIndexWordVoc::GetAllLessByFlt(const TStr& StartWordStr, TUInt64V& AllLessV) {
     TFlt StartWordFlt = StartWordStr.GetFlt();
     int WordId = WordH.FFirstKeyId();
     while (WordH.FNextKeyId(WordId)) {
@@ -4538,6 +4569,9 @@ uint64 TIndexVoc::GetWordId(const int& KeyId, const TStr& WordStr) const {
     return GetWordVoc(KeyId)->GetWordId(WordStr);
 }
 
+// below every real word id; TUInt64::Mx itself marks an unknown word in GetWordIdV
+const uint64 TIndexVoc::PosGapWordId = TUInt64::Mx - 1;
+
 void TIndexVoc::GetWordIdV(const int& KeyId, const TStr& TextStr, TUInt64V& WordIdV) const {
     QmAssert(IsWordVoc(KeyId));
     // tokenize string
@@ -4547,7 +4581,7 @@ void TIndexVoc::GetWordIdV(const int& KeyId, const TStr& TextStr, TUInt64V& Word
     for (int TokN = 0; TokN < TokV.Len(); TokN++) {
         const TStr& Tok = TokV[TokN];
         // in case of unknown word, GetWordId will return TUInt64::Mx
-        WordIdV.Add(GetWordId(KeyId, Tok));
+        WordIdV.Add(IsPosGapStr(Tok) ? PosGapWordId : GetWordId(KeyId, Tok));
     }
 }
 
@@ -4568,11 +4602,12 @@ void TIndexVoc::AddWordIdV(const int& KeyId, const TStr& TextStr, TUInt64V& Word
     QmAssert(IsWordVoc(KeyId));
     // tokenize string
     TStrV TokV; GetTokenizer(KeyId)->GetTokens(TextStr, TokV);
-    // map words to their ids
+    // map words to their ids (position gaps are not words)
     WordIdV.Gen(TokV.Len(), 0);
     const PIndexWordVoc& WordVoc = GetWordVoc(KeyId);
     for (int TokN = 0; TokN < TokV.Len(); TokN++) {
-        WordIdV.Add(WordVoc->AddWordStr(TokV[TokN]));
+        const TStr& Tok = TokV[TokN];
+        WordIdV.Add(IsPosGapStr(Tok) ? PosGapWordId : WordVoc->AddWordStr(Tok));
     }
     WordVoc->IncRecs();
     DirtyP = true;
@@ -4580,11 +4615,12 @@ void TIndexVoc::AddWordIdV(const int& KeyId, const TStr& TextStr, TUInt64V& Word
 
 void TIndexVoc::AddWordIdV(const int& KeyId, const TStrV& WordV, TUInt64V& WordIdV) {
     QmAssert(IsWordVoc(KeyId));
-    // map words to their ids
+    // map words to their ids (position gaps are not words)
     WordIdV.Gen(WordV.Len(), 0);
     const PIndexWordVoc& WordVoc = GetWordVoc(KeyId);
     for (int WordN = 0; WordN < WordV.Len(); WordN++) {
-        WordIdV.Add(WordVoc->AddWordStr(WordV[WordN]));
+        const TStr& Word = WordV[WordN];
+        WordIdV.Add(IsPosGapStr(Word) ? PosGapWordId : WordVoc->AddWordStr(Word));
     }
     WordVoc->IncRecs();
     DirtyP = true;
@@ -4618,6 +4654,28 @@ void TIndexVoc::GetAllLessV(const int& KeyId,
         GetWordVoc(KeyId)->GetAllLessByStr(StartWordId, WordIdV);
     } else if (KeyH[KeyId].IsSortByFlt()) {
         GetWordVoc(KeyId)->GetAllLessByFlt(StartWordId, WordIdV);
+    }
+}
+
+void TIndexVoc::GetAllGreaterV(const int& KeyId,
+    const TStr& StartWordStr, TUInt64V& WordIdV) {
+
+    // id-sorted keys only order the words in the vocabulary
+    if (KeyH[KeyId].IsSortByStr()) {
+        GetWordVoc(KeyId)->GetAllGreaterByStr(StartWordStr, WordIdV);
+    } else if (KeyH[KeyId].IsSortByFlt()) {
+        GetWordVoc(KeyId)->GetAllGreaterByFlt(StartWordStr, WordIdV);
+    }
+}
+
+void TIndexVoc::GetAllLessV(const int& KeyId,
+    const TStr& StartWordStr, TUInt64V& WordIdV) {
+
+    // id-sorted keys only order the words in the vocabulary
+    if (KeyH[KeyId].IsSortByStr()) {
+        GetWordVoc(KeyId)->GetAllLessByStr(StartWordStr, WordIdV);
+    } else if (KeyH[KeyId].IsSortByFlt()) {
+        GetWordVoc(KeyId)->GetAllLessByFlt(StartWordStr, WordIdV);
     }
 }
 
@@ -4710,8 +4768,24 @@ void TQueryItem::ParseWordStr(const TStr& WordStr, const TWPt<TIndexVoc>& IndexV
         if (!IsEqual() && !IsNotEqual()) {
             throw TQmExcept::New("Wrong sort type for text Key!");
         }
-        IndexVoc->GetWordIdV(KeyId, WordStr, WordIdV);
-        InitMaxPosDiff(MaxPosDiff);
+        TUInt64V TokWordIdV; IndexVoc->GetWordIdV(KeyId, WordStr, TokWordIdV);
+        // drop the position gaps (left by a tokenizer for removed stop words and
+        // sentence breaks): each gap between two words puts them one position
+        // further apart, so a phrase asks for the exact distance and a wider
+        // MaxPosDiff window shifts by the gaps
+        WordIdV.Gen(TokWordIdV.Len(), 0); MinPosDiffV.Clr(); MaxPosDiffV.Clr();
+        int Gaps = 0; bool GapsP = false;
+        for (int TokN = 0; TokN < TokWordIdV.Len(); TokN++) {
+            const uint64 WordId = TokWordIdV[TokN];
+            if (WordId == TIndexVoc::PosGapWordId) { Gaps++; GapsP = true; continue; }
+            if (!WordIdV.Empty()) {
+                MinPosDiffV.Add(1 + Gaps);
+                MaxPosDiffV.Add(MaxPosDiff > 0 ? MaxPosDiff + Gaps : MaxPosDiff - Gaps);
+            }
+            WordIdV.Add(WordId); Gaps = 0;
+        }
+        // without gaps the minimum is the default 1
+        if (!GapsP) { MinPosDiffV.Clr(); }
         // we are done
         return;
     }
@@ -4737,6 +4811,20 @@ void TQueryItem::ParseWordStr(const TStr& WordStr, const TWPt<TIndexVoc>& IndexV
         if (WordIdV.Empty() && (IsLess() || IsGreater())) {
             // behavior not defined for this case
             throw TQmExcept::New(TStr::Fmt("Unknown query string %d:'%s'!", KeyId.Val, WordStr.CStr()));
+        }
+    } else if (IsGreater() || IsLess()) {
+        // the bound is not in the vocabulary: keys sorted by string or by number can still
+        // compare it with the words that are (this used to return nothing); the order of
+        // id-sorted keys only covers words in the vocabulary
+        const TIndexKey& Key = IndexVoc->GetKey(KeyId);
+        if (!Key.IsSortByStr() && !Key.IsSortByFlt()) {
+            throw TQmExcept::New(TStr::Fmt("Unknown query string %d:'%s'!", KeyId.Val, WordStr.CStr()));
+        }
+        QmAssertR(!Key.IsSortByFlt() || WordStr.IsFlt(), "Query: range bound must be a number: '" + WordStr + "'");
+        if (IsGreater()) {
+            IndexVoc->GetAllGreaterV(KeyId, WordStr, WordIdV);
+        } else {
+            IndexVoc->GetAllLessV(KeyId, WordStr, WordIdV);
         }
     }
     InitMaxPosDiff(MaxPosDiff);
@@ -4840,7 +4928,10 @@ void TQueryItem::ParseKeys(const TWPt<TBase>& Base, const TWPt<TStore>& Store,
                         QmAssertR(Val->IsObj(), "Query: $or expects objects in array.");
                         OrItemV.Add(TQueryItem(Base, Store, Val));
                     }
-                    ItemV.Add(TQueryItem(oqitOr, OrItemV));
+                    // an OR of nothing matches nothing: use an empty record of the store
+                    // (as for an unknown $id) - an OR node without children has no store
+                    // to build its result from
+                    ItemV.Add(OrItemV.Empty() ? TQueryItem(Store, TUInt64::Mx) : TQueryItem(oqitOr, OrItemV));
                 }
             } else if (KeyNm == "$not") {
                 QmAssertR(KeyVal->IsObj(), "Query: $not expects object as value");
@@ -4965,6 +5056,8 @@ TQueryItem::TQueryItem(const TWPt<TBase>& Base, const TWPt<TStore>& Store, const
         for (int ValN = 0; ValN < ObjVals->GetArrVals(); ValN++) {
             ItemV.Add(TQueryItem(Base, Store, KeyNm, ObjVals->GetArrVal(ValN)));
         }
+        // an OR of nothing matches nothing: an empty record of the store (see ParseKeys)
+        if (ItemV.Empty()) { Type = oqitRec; Rec = TRec(Store, TUInt64::Mx); }
     } else if (KeyVal->IsArr()) {
         // we are an AND query of multiple subqueries on the same key
         Type = oqitAnd;
@@ -4976,6 +5069,10 @@ TQueryItem::TQueryItem(const TWPt<TBase>& Base, const TWPt<TStore>& Store, const
             // handle each value
             ItemV.Add(TQueryItem(Base, Store, KeyNm, Val));
         }
+        // an empty list of conditions for a key is most likely built from an empty list by
+        // mistake: matching all records of the store (an AND of nothing) would be dangerous,
+        // e.g. in a delete by query, so it is an error (it used to crash)
+        QmAssertR(!ItemV.Empty(), "Query: Empty list of conditions for key " + KeyNm);
     } else if (Key.IsValue() || Key.IsText()) {
         // we have a direct inverted index query
         KeyId = Key.GetKeyId();
@@ -5232,12 +5329,20 @@ TQueryItem::TQueryItem(const TWPt<TBase>& Base, const TStr& StoreNm, const TStr&
     const uint StoreId = Base->GetStoreByStoreNm(StoreNm)->GetStoreId();
     QmAssertR(Base->GetIndexVoc()->IsKeyNm(StoreId, KeyNm), "Unknown Key Name: " + KeyNm);
     KeyId = Base->GetIndexVoc()->GetKeyId(StoreId, KeyNm);
-    // make sure all the specified word ids are valid
-    for (const uint64 WordId : WordIdV) {
+    // make sure all the specified word ids are valid (the arguments - the members are still empty)
+    for (const uint64 WordId : _WordIdV) {
         QmAssertR(Base->GetIndexVoc()->IsWordId(KeyId, WordId), "Unknown word id");
     }
     WordIdV = _WordIdV;
     MaxPosDiffV = _MaxPosDiffV;
+}
+
+TQueryItem::TQueryItem(const TWPt<TBase>& Base, const TStr& StoreNm, const TStr& KeyNm,
+    const TUInt64V& _WordIdV, const TIntV& _MinPosDiffV, const TIntV& _MaxPosDiffV) :
+        TQueryItem(Base, StoreNm, KeyNm, _WordIdV, _MaxPosDiffV) {
+
+    QmAssertR(_MinPosDiffV.Empty() || _MinPosDiffV.Len() == _MaxPosDiffV.Len(), "Min and max position differences differ in length");
+    MinPosDiffV = _MinPosDiffV;
 }
 
 TQueryItem::TQueryItem(const TWPt<TBase>& Base, const int& _KeyId,
@@ -5681,10 +5786,10 @@ bool TIndex::TQmGixItemPos::Add(const int& Pos) {
     }
 }
 
-// compute the intersection of the current item (this) and Item, where the maximum allowed difference in
-// positions is MaxDiff. If MaxDiff value is negative we have a match if Item pos is on the left or right of
-// a position in this
-TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item, const int& MaxDiff, int& TotalMatchingDiff) const {
+// compute the intersection of the current item (this) and Item, where the allowed difference in positions
+// is between MinDiff and MaxDiff. If MaxDiff value is negative we have a match if Item pos is on the left or
+// right of a position in this (at most -MaxDiff apart, MinDiff is not used)
+TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item, const int& MinDiff, const int& MaxDiff, int& TotalMatchingDiff) const {
     // first remember the length of boths items
     const int PosLen1 = GetPosLen();
     const int PosLen2 = Item.GetPosLen();
@@ -5701,7 +5806,7 @@ TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item
                 continue;
             }
             // check if we are within the intersection, first simple case
-            if (MaxDiff > 0 && Pos1 < Pos2 && Pos2 <= (Pos1 + MaxDiff)) {
+            if (MaxDiff > 0 && (Pos1 + MinDiff) <= Pos2 && Pos2 <= (Pos1 + MaxDiff)) {
                 TotalMatchingDiff += Pos2 - Pos1;
                 _Item.Add(Pos2); break;
             }
@@ -5712,7 +5817,7 @@ TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item
             }
             // check for special case when Pos2 is after the break (% 0xFF).
             // in such case Pos2 is near 0 and we just offset it for 0xFF
-            if ((MaxDiff > 0 && Pos1 < (Pos2 + Modulo) && (Pos2 + Modulo) <= (Pos1 + MaxDiff)) ||
+            if ((MaxDiff > 0 && (Pos1 + MinDiff) <= (Pos2 + Modulo) && (Pos2 + Modulo) <= (Pos1 + MaxDiff)) ||
                 (MaxDiff < 0 && Modulo - abs(Pos1 - Pos2) <= -MaxDiff))
             {
                 TotalMatchingDiff += (Pos2 + Modulo) - Pos1;
@@ -5850,10 +5955,12 @@ static int GallopToRecIdPos(const TVec<TIndex::TQmGixItemPos>& ItemV, const uint
 }
 
 void TIndex::DoQueryPos(const int& KeyId, const TUInt64V& WordIdV,
-        const TIntV& MaxDiffV, TUInt64IntKdV& RecIdFqV) const {
+        const TIntV& MinDiffV, const TIntV& MaxDiffV, TUInt64IntKdV& RecIdFqV) const {
 
     // max diff values represent maximum distances between individual words in WordIdV therefore we should have one less value
     QmAssert(MaxDiffV.Len() + 1 == WordIdV.Len());
+    // min diff values are optional (empty = 1 between all words)
+    QmAssert(MinDiffV.Empty() || MinDiffV.Len() == MaxDiffV.Len());
     // prepare empty return vector
     RecIdFqV.Clr();
     // value that will contain the minimum distance between matches found using the Intersection()
@@ -5869,7 +5976,8 @@ void TIndex::DoQueryPos(const int& KeyId, const TUInt64V& WordIdV,
     for (int WordN = 1; WordN < WordIdV.Len(); WordN++) {
         // stop in case we are out of candidates
         if (CurrentItemV.Empty()) { break; }
-        // get the max diff value to be used
+        // get the min and max diff values to be used
+        const int MinDiff = MinDiffV.Empty() ? 1 : MinDiffV[WordN - 1].Val;
         const int& MaxDiff = MaxDiffV[WordN - 1];
         // get new word items
         TVec<TQmGixItemPos> WordItemV;
@@ -5901,7 +6009,7 @@ void TIndex::DoQueryPos(const int& KeyId, const TUInt64V& WordIdV,
                 for (int W = WordItemN; W < WordRunEnd; W++) {
                     for (int C = CurN; C < CurRunEnd; C++) {
                         // find any intersections of words
-                        TQmGixItemPos _Item = CurrentItemV[C].Intersect(WordItemV[W], MaxDiff, MinFoundDist);
+                        TQmGixItemPos _Item = CurrentItemV[C].Intersect(WordItemV[W], MinDiff, MaxDiff, MinFoundDist);
                         // keep if there is intersection
                         if (!_Item.Empty()) { _ItemV.Add(_Item); }
                     }
@@ -5916,28 +6024,28 @@ void TIndex::DoQueryPos(const int& KeyId, const TUInt64V& WordIdV,
 
     // prepare final results by getting record ids that survived the intersecting.
     // there can be multiple items in the vector with the same rec id, but they are placed together in the vector
-    // frequency is the number of positions that were kept till the last word.
-    if (CurrentItemV.Len() > 0) {
-        RecIdFqV.Add(TUInt64IntKd(CurrentItemV[0].GetRecId(), CurrentItemV[0].GetPosLen()));
-        // the recid for the last item in the RecIdFqV - we update this so that we know if
-        // we should just update the fq or add the record also
-        uint64 LastRecId = CurrentItemV[0].GetRecId();
-        for (int ItemN = 1; ItemN < CurrentItemV.Len(); ItemN++) {
-            // get record id
-            const uint64 RecId = CurrentItemV[ItemN].GetRecId();
-            // get number of occurences that survived
-            const int Fq = CurrentItemV[ItemN].GetPosLen();
-            if (RecId == LastRecId) {
-                // just increase the Fq
-                RecIdFqV[RecIdFqV.Len()-1].Dat += Fq;
+    // frequency is the number of distinct positions that were kept till the last word. With a MaxDiff other
+    // than +1 (NEAR included) one position can be kept by several items of a record, once for every item of
+    // the previous word that has a position near it, so it must not be counted per item. Positions within one
+    // item are distinct, and a word's positions are distinct within a record, so deduplicating by value is exact
+    TIntV RecPosV;
+    for (int ItemN = 0; ItemN < CurrentItemV.Len(); ) {
+        const uint64 RecId = CurrentItemV[ItemN].GetRecId();
+        int RunEnd = ItemN + 1;
+        while (RunEnd < CurrentItemV.Len() && CurrentItemV[RunEnd].GetRecId() == RecId) { RunEnd++; }
+        int Fq = CurrentItemV[ItemN].GetPosLen();
+        if (RunEnd - ItemN > 1) {
+            RecPosV.Clr(false);
+            for (int RunN = ItemN; RunN < RunEnd; RunN++) {
+                const TQmGixItemPos& Item = CurrentItemV[RunN];
+                for (int PosN = 0; PosN < Item.GetPosLen(); PosN++) { RecPosV.Add(Item.GetPos(PosN)); }
             }
-            else {
-                // add to return results
-                RecIdFqV.Add(TUInt64IntKd(RecId, Fq));
-                // remember the last recid we've added
-                LastRecId = RecId;
-            }
+            // sort and remove duplicates
+            RecPosV.Merge();
+            Fq = RecPosV.Len();
         }
+        RecIdFqV.Add(TUInt64IntKd(RecId, Fq));
+        ItemN = RunEnd;
     }
 }
 
@@ -6096,6 +6204,8 @@ void TIndex::IndexText(const int& KeyId, const TStr& TextStr, const uint64& RecI
     WordIdV.Sort();
     for (int WordIdN = 0; WordIdN < WordIdV.Len(); ) {
         const uint64 WordId = WordIdV[WordIdN];
+        // position gaps sort last and are not words
+        if (WordId == TIndexVoc::PosGapWordId) { break; }
         int WordFq = 1;
         while (WordIdN + WordFq < WordIdV.Len() && (uint64)WordIdV[WordIdN + WordFq] == WordId) { WordFq++; }
         IndexGix(KeyId, WordId, RecId, WordFq);
@@ -6113,6 +6223,8 @@ void TIndex::IndexText(const int& KeyId, const TStrV& TokenV, const uint64& RecI
     WordIdV.Sort();
     for (int WordIdN = 0; WordIdN < WordIdV.Len(); ) {
         const uint64 WordId = WordIdV[WordIdN];
+        // position gaps sort last and are not words
+        if (WordId == TIndexVoc::PosGapWordId) { break; }
         int WordFq = 1;
         while (WordIdN + WordFq < WordIdV.Len() && (uint64)WordIdV[WordIdN + WordFq] == WordId) { WordFq++; }
         IndexGix(KeyId, WordId, RecId, WordFq);
@@ -6125,6 +6237,14 @@ void TIndex::IndexJoin(const TWPt<TStore>& Store, const int& JoinId,
     const uint64& RecId, const uint64& JoinRecId, const int& JoinFq) {
 
     IndexGix(Store->GetJoinKeyId(JoinId), RecId, JoinRecId, JoinFq);
+}
+
+/// Frequency for a small-gix item, which stores it as int16. A plain cast wraps (40000 would
+/// index as a negative delete marker, and deleting it would add a positive ghost), so
+/// IndexGix and DeleteGix both clamp its magnitude to TSInt::Mx and stay symmetric. Values
+/// that fit are kept as they are: a frequency of 0 still indexes nothing, as in the full gix
+static int16 GetSmallGixFq(const int& RecFq) {
+    return (int16)TInt::GetInRng(RecFq, -(int)TSInt::Mx, (int)TSInt::Mx);
 }
 
 void TIndex::IndexGix(const int& KeyId, const uint64& WordId, const uint64& RecId, const int& RecFq) {
@@ -6142,7 +6262,7 @@ void TIndex::IndexGix(const int& KeyId, const uint64& WordId, const uint64& RecI
         // always-on guard: the (uint) cast silently WRAPS for RecId >= 2^32 and
         // would corrupt the postings of an unrelated record
         QmAssertR(RecId < (uint64)TUInt::Mx, "[TIndex::IndexGix] RecId overflows the 32-bit small-gix item");
-        GixSmall->AddItem(TKeyWord(KeyId, WordId), TQmGixItemSmall((uint)RecId, (int16)RecFq)); break;
+        GixSmall->AddItem(TKeyWord(KeyId, WordId), TQmGixItemSmall((uint)RecId, GetSmallGixFq(RecFq))); break;
     case oikgtTiny:
         QmAssertR(RecId < (uint64)TUInt::Mx, "[TIndex::IndexGix] RecId overflows the 32-bit tiny-gix item");
         GixTiny->AddItem(TKeyWord(KeyId, WordId), TQmGixItemTiny((uint)RecId)); break;
@@ -6182,11 +6302,12 @@ void TIndex::DeleteText(const int& KeyId, const TStr& TextStr, const uint64& Rec
     // unknown words come back as TUInt64::Mx and were never indexed anyway
     TUInt64V WordIdV; IndexVoc->GetWordIdV(KeyId, TextStr, WordIdV);
     // aggregate by word with sort + run-length count (see IndexText), skipping
-    // unknown words - TUInt64::Mx sorts last, so the loop just stops there
+    // position gaps and unknown words - PosGapWordId and TUInt64::Mx sort last,
+    // so the loop just stops there
     WordIdV.Sort();
     for (int WordIdN = 0; WordIdN < WordIdV.Len(); ) {
         const uint64 WordId = WordIdV[WordIdN];
-        if (WordId == TUInt64::Mx) { break; }
+        if (WordId >= TIndexVoc::PosGapWordId) { break; }
         int WordFq = 1;
         while (WordIdN + WordFq < WordIdV.Len() && (uint64)WordIdV[WordIdN + WordFq] == WordId) { WordFq++; }
         DeleteGix(KeyId, WordId, RecId, WordFq);
@@ -6227,7 +6348,7 @@ void TIndex::DeleteGix(const int& KeyId, const uint64& WordId, const uint64& Rec
         case oikgtFull:
             GixFull->AddItem(TKeyWord(KeyId, WordId), TQmGixItemFull(RecId, -RecFq)); break;
         case oikgtSmall:
-            GixSmall->AddItem(TKeyWord(KeyId, WordId), TQmGixItemSmall((uint)RecId, (int16)-RecFq)); break;
+            GixSmall->AddItem(TKeyWord(KeyId, WordId), TQmGixItemSmall((uint)RecId, (int16)-GetSmallGixFq(RecFq))); break;
         case oikgtTiny:
             GixTiny->DelItem(TKeyWord(KeyId, WordId), TQmGixItemTiny((uint)RecId)); break;
         default: throw TQmExcept::New("[TIndex::Delete] Unsupported gix type!");
@@ -6494,10 +6615,13 @@ void TIndex::BatchDeleteFromGix(const TIntSet& KeyIdSet, const TUInt64H& RecIdSe
 }
 
 void TIndex::ComputeWordItemPos(const int& KeyId, const TUInt64V& WordIdV, const uint64& RecId, TVec<TPair<TUInt64, TQmGixItemPos>>& WordIdPosPrV) {
-    // create a vector of positions computed by modulo
+    // create a vector of positions computed by modulo. A position gap takes its
+    // position but has nothing to index, and neither does an unknown word (only
+    // GetWordIdV produces those, for deletes - it was never indexed)
     typedef TPair<TInt, TUInt64> TPosWordIdPr;
     TVec<TPosWordIdPr> PosWordIdPrV(WordIdV.Len(), 0);
     for (int N = 0; N < WordIdV.Len(); N++) {
+        if (WordIdV[N] >= TIndexVoc::PosGapWordId) { continue; }
         PosWordIdPrV.Add(TPosWordIdPr(TQmGixItemPos::GetPosByModulo(N), WordIdV[N]));
     }
 
@@ -6922,10 +7046,10 @@ void TIndex::SearchGixJoin(const int& KeyId, const TUInt64V& RecIdV, TUInt64IntK
 }
 
 PRecSet TIndex::SearchTextPos(const TWPt<TBase>& Base, const int& KeyId,
-        const TUInt64V& WordIdV, const TIntV& MaxDiffV) const {
+        const TUInt64V& WordIdV, const TIntV& MinDiffV, const TIntV& MaxDiffV) const {
 
     // execute query
-    TUInt64IntKdV RecIdFqV; DoQueryPos(KeyId, WordIdV, MaxDiffV, RecIdFqV);
+    TUInt64IntKdV RecIdFqV; DoQueryPos(KeyId, WordIdV, MinDiffV, MaxDiffV, RecIdFqV);
     // wrap as record set and return
     const uint StoreId = IndexVoc->GetKey(KeyId).GetStoreId();
     return TRecSet::NewByMove(Base->GetStoreByStoreId(StoreId), RecIdFqV, true);
@@ -7052,17 +7176,26 @@ bool TIndex::HasJoin(const int& JoinKeyId, const uint64& RecId) const
     TKeyWord KeyWord(JoinKeyId, RecId);
     // check which Gix to use
     const TIndexKeyGixType GixType = GetGixType(JoinKeyId);
-    // send to appropriate index
+    // fast path: no itemset, no join
+    bool IsKeyP = false, IsCachedP = false;
     switch (GixType) {
     case oikgtFull:
-        return GixFull->IsKey(KeyWord);
+        IsKeyP = GixFull->IsKey(KeyWord); IsCachedP = IsKeyP && GixFull->IsItemSetCached(KeyWord); break;
     case oikgtSmall:
-        return GixSmall->IsKey(KeyWord);
+        IsKeyP = GixSmall->IsKey(KeyWord); IsCachedP = IsKeyP && GixSmall->IsItemSetCached(KeyWord); break;
     case oikgtTiny:
-        return GixTiny->IsKey(KeyWord);
+        IsKeyP = GixTiny->IsKey(KeyWord); IsCachedP = IsKeyP && GixTiny->IsItemSetCached(KeyWord); break;
     default:
         throw TQmExcept::New("[TIndex::HasJoin] Unsupported gix type!");
     }
+    if (!IsKeyP) { return false; }
+    // the itemset outlives its last join: after DelJoin it still holds the item plus a
+    // pending delete marker until it is flushed. Only an itemset in the cache can be in that
+    // state (a stored one has its deletes applied and is never empty), so only then look for
+    // a live item (HasGixJoinInRange runs Def() first, which applies the deletes). Loading
+    // every itemset would make the hasDuplicate filter read one per article from disk
+    if (!IsCachedP) { return true; }
+    return HasGixJoinInRange(JoinKeyId, RecId, 0, TUInt64::Mx);
 }
 
 void TIndex::SaveTxt(const TWPt<TBase>& Base, const TStr& FNm) {
@@ -8322,7 +8455,7 @@ TPair<TBool, PRecSet> TBase::_Search(const TQueryItem& QueryItem) {
     } else if (QueryItem.IsTextPos()) {
         // we have text position query
         PRecSet RecSet = Index->SearchTextPos(this, QueryItem.GetKeyId(),
-            QueryItem.GetWordIdV(), QueryItem.GetMaxPosDiff());
+            QueryItem.GetWordIdV(), QueryItem.GetMinPosDiff(), QueryItem.GetMaxPosDiff());
         // return the pair
         return TPair<TBool, PRecSet>(false, RecSet);
     } else if (QueryItem.IsGeo()) {
@@ -8418,6 +8551,9 @@ TPair<TBool, PRecSet> TBase::_Search(const TQueryItem& QueryItem) {
             return TPair<TBool, PRecSet>(!NotRecSet.Val1, NotRecSet.Val2);
         }
         const bool IsAnd = QueryItem.IsAnd();
+        // the json parser turns empty AND/OR nodes into the whole store / an empty set; one
+        // built in code has no store to return records from, so fail cleanly on it
+        QmAssertR(QueryItem.IsItems(), "Query: empty AND/OR node");
         // Evaluate the children ONE AT A TIME, merging as we go. For AND this
         // enables short-circuiting: once the running non-negated result is empty,
         // the remaining operands are skipped WITHOUT being evaluated (intersecting

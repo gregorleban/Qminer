@@ -24,6 +24,12 @@ private:
     int VerbosityLevel;
     char NotifyBuff[NOTIFY_BUFF_SIZE];
     int StartingSpaces;
+    // a logger is shared between threads (e.g. the kafka processing thread and the libuv
+    // thread), and the Fmt methods format into the shared NotifyBuff: every write and every
+    // change of the notifier list holds this. Recursive, because the Fmt methods call
+    // Notify/Status with it held, and so that a notifier that logs to this same logger
+    // does not deadlock
+    std::recursive_mutex LogMx;
 
     //TLogger(const TLogger&);
     TLogger& operator=(const TLogger&);
@@ -41,16 +47,17 @@ public:
     TVec<PNotify> NotifyInstV;
 
     // (In/De)creaseSpaces methods allow one to have indented content in the logs. can be used to get tree-like view of function calls
-    void IncreaseSpaces(const int& ForVal = 2) { StartingSpaces = MIN(StartingSpaces + ForVal, 100); }
-    void DecreaseSpaces(const int& ForVal = 2) { StartingSpaces = MAX(StartingSpaces - ForVal, 0); }
-    void ResetSpaces() { StartingSpaces = 0; }
+    void IncreaseSpaces(const int& ForVal = 2) { std::lock_guard<std::recursive_mutex> Lock(LogMx); StartingSpaces = MIN(StartingSpaces + ForVal, 100); }
+    void DecreaseSpaces(const int& ForVal = 2) { std::lock_guard<std::recursive_mutex> Lock(LogMx); StartingSpaces = MAX(StartingSpaces - ForVal, 0); }
+    void ResetSpaces() { std::lock_guard<std::recursive_mutex> Lock(LogMx); StartingSpaces = 0; }
 
     // when calling NotifyVerbose, only VerbosityLevel >= _VerbosityLevel will be used
     void SetVerbosityLevel(const int _VerbosityLevel) { VerbosityLevel = _VerbosityLevel; }
     int GetVerbosityLevel() { return VerbosityLevel; }
-    void AddLogger(const PNotify& Notify) { NotifyInstV.Add(Notify); }
-    void RemoveLoggers() { NotifyInstV.Clr(); }
+    void AddLogger(const PNotify& Notify) { std::lock_guard<std::recursive_mutex> Lock(LogMx); NotifyInstV.Add(Notify); }
+    void RemoveLoggers() { std::lock_guard<std::recursive_mutex> Lock(LogMx); NotifyInstV.Clr(); }
     void RemoveLogger(const PNotify& Notify) {
+        std::lock_guard<std::recursive_mutex> Lock(LogMx);
         // SearchForW on the vector doesn't compile so we have to check item by item
         for (int N = 0; N < NotifyInstV.Len(); N++) {
             if (NotifyInstV[N]() == Notify())

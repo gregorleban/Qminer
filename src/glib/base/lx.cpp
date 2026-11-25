@@ -245,27 +245,28 @@ bool TLxSymStr::IsSep(const TLxSym& PrevSym, const TLxSym& Sym){
 TILxSymSt::TILxSymSt():
   Sym(syUndef),
   Str(), UcStr(), CmtStr(),
-  Bool(false), Int(0), Flt(0), FltIsIntP(false), FltInt64(0),
+  Bool(false), Int(0), Flt(0), FltIsIntP(false), FltIsUInt64P(false), FltInt64(0), FltUInt64(0),
   SymLnN(-1), SymLnChN(-1), SymChN(-1){}
 
 TILxSymSt::TILxSymSt(const TILxSymSt& SymSt):
   Sym(SymSt.Sym),
   Str(SymSt.Str), UcStr(SymSt.UcStr), CmtStr(SymSt.CmtStr),
-  Bool(SymSt.Bool), Int(SymSt.Int), Flt(SymSt.Flt), FltIsIntP(SymSt.FltIsIntP), FltInt64(SymSt.FltInt64),
+  Bool(SymSt.Bool), Int(SymSt.Int), Flt(SymSt.Flt), FltIsIntP(SymSt.FltIsIntP), FltIsUInt64P(SymSt.FltIsUInt64P),
+  FltInt64(SymSt.FltInt64), FltUInt64(SymSt.FltUInt64),
   SymLnN(SymSt.SymLnN), SymLnChN(SymSt.SymLnChN), SymChN(SymSt.SymChN){Fail;}
 
 TILxSymSt::TILxSymSt(TILx& Lx):
   Sym(Lx.Sym),
   Str(Lx.Str), UcStr(Lx.UcStr), CmtStr(Lx.CmtStr),
   Bool(Lx.Bool), Int(Lx.Int), Flt(Lx.Flt),
-  FltIsIntP(Lx.FltIsIntP), FltInt64(Lx.FltInt64),
+  FltIsIntP(Lx.FltIsIntP), FltIsUInt64P(Lx.FltIsUInt64P), FltInt64(Lx.FltInt64), FltUInt64(Lx.FltUInt64),
   SymLnN(Lx.SymLnN), SymLnChN(Lx.SymLnChN), SymChN(Lx.SymChN){}
 
 void TILxSymSt::Restore(TILx& Lx){
   Lx.Sym=Sym;
   Lx.Str=Str; Lx.UcStr=UcStr; Lx.CmtStr=CmtStr;
   Lx.Bool=Bool; Lx.Int=Int; Lx.Flt=Flt;
-  Lx.FltIsIntP=FltIsIntP; Lx.FltInt64=FltInt64;
+  Lx.FltIsIntP=FltIsIntP; Lx.FltIsUInt64P=FltIsUInt64P; Lx.FltInt64=FltInt64; Lx.FltUInt64=FltUInt64;
   Lx.SymLnN=SymLnN; Lx.SymLnChN=SymLnChN; Lx.SymChN=SymChN;}
 
 /////////////////////////////////////////////////
@@ -281,10 +282,15 @@ TILx::TILx(const PSIn& _SIn, const TFSet& OptSet, const TLxChDefTy& ChDefTy):
   IsTabSep(false), IsList(false), IsIgnoreEscape(false),
   Sym(syUndef),
   Str(), UcStr(), CmtStr(),
-  Bool(false), Int(0), Flt(0), FltIsIntP(false), FltInt64(0),
+  Bool(false), Int(0), Flt(0), FltIsIntP(false), FltIsUInt64P(false), FltInt64(0), FltUInt64(0),
   SymLnN(-1), SymLnChN(-1), SymChN(-1){
   for (int Opt=0; Opt<iloMx; Opt++){
     if (OptSet.In(Opt)){SetOpt(Opt, true);}}
+  // see GetCh: only the in-memory streams report the bytes left in Len()
+  TSIn* SInPt=&RSIn;
+  LxBfP=(dynamic_cast<TStrIn*>(SInPt)!=NULL)||(dynamic_cast<TChAIn*>(SInPt)!=NULL)||
+   (dynamic_cast<TMIn*>(SInPt)!=NULL)||(dynamic_cast<TMemIn*>(SInPt)!=NULL)||
+   (dynamic_cast<TThinMIn*>(SInPt)!=NULL);
 }
 
 void TILx::SetOpt(const int& Opt, const bool& Val){
@@ -356,7 +362,11 @@ TLxSym TILx::GetSym(const TFSet& Expect){
       Sym=syStr; QuoteP=false;
     }
   } else {
-    // usual symbol
+    // usual symbol; skipped line breaks and comments jump back to NextSym
+    // (they used to recurse into GetSym, one stack frame each, which a long
+    // run of them overflowed); CmtStr keeps the first skipped comment
+    bool CmtP=false;
+    NextSym:
     while (ChDef.IsSpace(Ch)){GetCh();}
     SymLnN=LnN; SymLnChN=LnChN; SymChN=ChN;
 
@@ -425,40 +435,36 @@ TLxSym TILx::GetSym(const TFSet& Expect){
               // consecutive \uXXXX escapes. Encoding the halves independently
               // produced CESU-8 (invalid UTF-8 - every emoji sent the standard
               // way); unpaired halves now become U+FFFD
-              if (UChCd >= 0xD800 && UChCd <= 0xDBFF) {
+              bool EscP = false;
+              while (UChCd >= 0xD800 && UChCd <= 0xDBFF) {
                 GetCh();
-                if (Ch == '\\') {
-                  GetCh();
-                  if (Ch == 'u') {
-                    int LoChCd = 0;
-                    for (int HexN = 0; HexN < 4; HexN++) {
-                      GetCh(); EAssertR(TCh::IsHex(Ch), "Invalid hexadecimal digit in unicode escape");
-                      LoChCd = 16 * LoChCd + TCh::GetHex(Ch);
-                    }
-                    if (LoChCd >= 0xDC00 && LoChCd <= 0xDFFF) {
-                      // valid pair - combine into the real codepoint
-                      UChCd = 0x10000 + ((UChCd - 0xD800) << 10) + (LoChCd - 0xDC00);
-                    } else {
-                      // unpaired high surrogate followed by another \u escape
-                      TUnicode::EncodeUtf8(0xFFFD, Str);
-                      if (!IsCsSens){TUnicode::EncodeUtf8(0xFFFD, UcStr);}
-                      UChCd = (LoChCd == 0) ? 32 :
-                          ((LoChCd >= 0xD800 && LoChCd <= 0xDFFF) ? 0xFFFD : LoChCd);
-                    }
-                    TUnicode::EncodeUtf8(UChCd, Str);
-                    if (!IsCsSens){TUnicode::EncodeUtf8(UChCd, UcStr);}
-                    GetCh(); break;
-                  }
-                  // '\' followed by a different escape: emit U+FFFD for the
-                  // unpaired high surrogate and reprocess the pending escape
+                if (Ch != '\\') { break; }
+                GetCh();
+                if (Ch != 'u') { EscP = true; break; }
+                int LoChCd = 0;
+                for (int HexN = 0; HexN < 4; HexN++) {
+                  GetCh(); EAssertR(TCh::IsHex(Ch), "Invalid hexadecimal digit in unicode escape");
+                  LoChCd = 16 * LoChCd + TCh::GetHex(Ch);
+                }
+                if (LoChCd >= 0xDC00 && LoChCd <= 0xDFFF) {
+                  // valid pair - combine into the real codepoint
+                  UChCd = 0x10000 + ((UChCd - 0xD800) << 10) + (LoChCd - 0xDC00);
+                } else {
+                  // unpaired high surrogate followed by another \u escape; if
+                  // that is a high surrogate too, it becomes the pending one
+                  // (it may still pair with the escape after it)
                   TUnicode::EncodeUtf8(0xFFFD, Str);
                   if (!IsCsSens){TUnicode::EncodeUtf8(0xFFFD, UcStr);}
-                  goto ProcessEscape;
+                  UChCd = LoChCd;
                 }
-                // unpaired high surrogate followed by a plain character: emit
-                // U+FFFD and let the outer loop process the current character
+              }
+              if (UChCd >= 0xD800 && UChCd <= 0xDBFF) {
+                // unpaired high surrogate followed by a plain character or a
+                // different escape: emit U+FFFD, then the outer loop processes
+                // the current character or the pending escape is reprocessed
                 TUnicode::EncodeUtf8(0xFFFD, Str);
                 if (!IsCsSens){TUnicode::EncodeUtf8(0xFFFD, UcStr);}
+                if (EscP) { goto ProcessEscape; }
                 break;
               }
               if (UChCd >= 0xDC00 && UChCd <= 0xDFFF) { UChCd = 0xFFFD; } // lone low surrogate
@@ -497,18 +503,32 @@ TLxSym TILx::GetSym(const TFSet& Expect){
       if (!IsCsSens){UcStr=Str;}
       if (IntP&&(Expect.In(syInt))){
         Sym=syInt; Int=atoi(Str.CStr());
-        FltIsIntP=false; FltInt64=0;
+        FltIsIntP=false; FltIsUInt64P=false; FltInt64=0; FltUInt64=0;
       } else {
         Sym=syFlt; Flt=atof(Str.CStr());
-        // exact-integer sidecar (see the member doc in lx.h): up to 18 digits
-        // always fit an int64, so the value survives above 2^53 where the
-        // double starts rounding
-        FltIsIntP=false; FltInt64=0;
+        // exact-integer sidecar (see the member doc in lx.h): the value
+        // survives above 2^53 where the double starts rounding, up to the
+        // int64 range for negative and the uint64 range for positive numbers
+        FltIsIntP=false; FltIsUInt64P=false; FltInt64=0; FltUInt64=0;
         if (IntP){
           const char* NumCStr=Str.CStr();
-          const int DigitLen=Str.Len()-((NumCStr[0]=='-'||NumCStr[0]=='+')?1:0);
-          if (DigitLen>0 && DigitLen<=18){
-            FltIsIntP=true; FltInt64=strtoll(NumCStr, NULL, 10);
+          const bool NegP=(NumCStr[0]=='-');
+          const char* DigitCStr=NumCStr+((NumCStr[0]=='-'||NumCStr[0]=='+')?1:0);
+          // the token is a sign and digits only; accumulate with an overflow check
+          bool FitP=(*DigitCStr!=0); uint64 AbsVal=0;
+          for (const char* DigitCh=DigitCStr; FitP&&(*DigitCh!=0); DigitCh++){
+            const uint64 Digit=uint64(*DigitCh-'0');
+            if (AbsVal>(TUInt64::Mx-Digit)/10){FitP=false;}
+            else {AbsVal=10*AbsVal+Digit;}
+          }
+          if (FitP&&NegP){
+            // the int64 range reaches -2^63, one past -TInt64::Mx
+            if (AbsVal<=uint64(TInt64::Mx)){FltIsIntP=true; FltInt64=-int64(AbsVal);}
+            else if (AbsVal==uint64(TInt64::Mx)+1){FltIsIntP=true; FltInt64=TInt64::Mn;}
+          } else
+          if (FitP){
+            if (AbsVal<=uint64(TInt64::Mx)){FltIsIntP=true; FltInt64=int64(AbsVal);}
+            else {FltIsUInt64P=true; FltUInt64=AbsVal;}
           }
         }
       }
@@ -517,7 +537,7 @@ TLxSym TILx::GetSym(const TFSet& Expect){
       Sym=syEoln;
       if (Ch==TCh::CrCh){if (GetCh()==TCh::LfCh){GetCh();}} else
       if (Ch==TCh::LfCh){if (GetCh()==TCh::CrCh){GetCh();}}
-      LnN++; LnChN=0; if (!IsRetEoln){GetSym(Expect);}
+      LnN++; LnChN=0; if (!IsRetEoln){goto NextSym;}
     } else
     if (Ch=='/'){
       GetCh();
@@ -531,18 +551,31 @@ TLxSym TILx::GetSym(const TFSet& Expect){
         if (Ch==TCh::LfCh){
           if (GetCh()==TCh::CrCh){GetCh();}
         }
-        if (IsRetEoln){Sym=syEoln;} else {GetSym(Expect);}
-        CmtStr=_CmtStr;
+        if (!CmtP){CmtStr=_CmtStr; CmtP=true;}
+        if (IsRetEoln){Sym=syEoln;} else {goto NextSym;}
       } else
       if (Ch=='*'){
+        // the comment ends at the first "*/", also in "**/"; "/**/" is an empty comment
+        // (the old loop skipped the character after a '*', so "**/" did not end the
+        // comment, and it popped two characters from the text, which failed on "/**/")
         TChA _CmtStr;
-        do {
-          while (GetCh()!='*'){_CmtStr+=Ch;}
-          _CmtStr+=GetCh();
-        } while (Ch!='/');
-        _CmtStr.Pop(); _CmtStr.Pop(); _CmtStr.Trunc();
-        GetCh(); GetSym(Expect);
-        CmtStr=_CmtStr;
+        GetCh();
+        forever {
+          // at the end of input GetCh keeps returning EofCh, so an unterminated
+          // comment used to loop until _CmtStr hit the 2GB allocation assert
+          if (Ch==TCh::EofCh){
+            throw PExcept(new TExcept(TStr("Unterminated comment [")+GetFPosStr()+"]"));}
+          if (Ch=='*'){
+            if (GetCh()=='/'){break;}
+            _CmtStr+='*';
+          } else {
+            _CmtStr+=Ch; GetCh();
+          }
+        }
+        _CmtStr.Trunc();
+        GetCh();
+        if (!CmtP){CmtStr=_CmtStr; CmtP=true;}
+        goto NextSym;
       } else {
         Sym=sySlash;
       }
@@ -588,8 +621,8 @@ TLxSym TILx::GetSym(const TFSet& Expect){
             if (Ch==TCh::LfCh){
               if (GetCh()==TCh::CrCh){GetCh();}
             }
-            if (IsRetEoln){Sym=syEoln;} else {GetSym(Expect);}
-            CmtStr=_CmtStr;
+            if (!CmtP){CmtStr=_CmtStr; CmtP=true;}
+            if (IsRetEoln){Sym=syEoln;} else {goto NextSym;}
           } else {
             Sym=syHash; GetCh();
           }

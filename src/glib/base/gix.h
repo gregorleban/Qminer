@@ -889,6 +889,11 @@ public:
 
     /// do we have Key in the index?
     bool IsKey(const TKey& Key) const { return KeyIdH.IsKey(Key); }
+    /// is the itemset of Key loaded in the cache? Only a cached itemset can hold changes
+    /// that were not applied yet (pending deletes): StoreItemSet applies them before it
+    /// writes an itemset out, and removes the key if that leaves the itemset empty
+    bool IsItemSetCached(const TKey& Key) const {
+        return KeyIdH.IsKey(Key) && ItemSetCache.IsKey(KeyIdH.GetDat(Key)); }
     /// number of keys in the index
     int GetKeys() const { return KeyIdH.Len(); }
     /// sort keys
@@ -1041,7 +1046,8 @@ public:
     /// number of keys scanned.
     int VerifyAllKeys(TStrV& FailedKeyStrV) const;
     /// Compare data stored under the given key in this and the other gix.
-    /// Keys with more than MxItems items are compared by count and first/last item only.
+    /// Keys with more than MxItems items are compared by count and first/last item only;
+    /// a smaller count is accepted when this gix's delete markers explain it (as CopyTo does).
     bool IsKeyDataEqual(const TGix<TKey, TItem>& OtherGix, const TKey& Key, const int& MxItems = 5000000) const;
     /// Compare data of (approximately) SampleKeys keys, evenly sampled over all keys,
     /// between this and the other gix. Returns false if any compared key differs.

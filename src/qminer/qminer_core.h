@@ -2486,6 +2486,14 @@ public:
     void GetAllLessByStr(const uint64& StartWordId, TUInt64V& AllLessV);
     /// Get all words that have value numerically smaller the `startWordId'
     void GetAllLessByFlt(const uint64& StartWordId, TUInt64V& AllLessV);
+    /// Same as above, for a bound given as a string (does not have to be in the vocabulary)
+    void GetAllGreaterByStr(const TStr& StartWordStr, TUInt64V& AllGreaterV);
+    /// Same as above, for a bound given as a string (does not have to be in the vocabulary)
+    void GetAllGreaterByFlt(const TStr& StartWordStr, TUInt64V& AllGreaterV);
+    /// Same as above, for a bound given as a string (does not have to be in the vocabulary)
+    void GetAllLessByStr(const TStr& StartWordStr, TUInt64V& AllLessV);
+    /// Same as above, for a bound given as a string (does not have to be in the vocabulary)
+    void GetAllLessByFlt(const TStr& StartWordStr, TUInt64V& AllLessV);
 
     /// Increase count of records that were sent through this vocabulary (useful for document frequency counts)
     void IncRecs() { Recs++; }
@@ -2535,6 +2543,15 @@ private:
     TIndexVoc(): DirtyP(true) { }
     TIndexVoc(TSIn& SIn);
 public:
+    /// The empty token is a position gap: tokenizers that keep the positions of
+    /// the words they drop (stop words, sentence breaks) emit one "" per skipped
+    /// position. GetWordIdV and AddWordIdV map it to this word id, which
+    /// advances the position in a text position key but is never indexed and
+    /// never added to a vocabulary
+    static const uint64 PosGapWordId;
+    /// Is the token a position gap?
+    static bool IsPosGapStr(const TStr& WordStr) { return WordStr.Empty(); }
+
     /// Create new index vocabulary
     static PIndexVoc New() { return new TIndexVoc; }
     /// Load existing vocabulary from stream
@@ -2632,6 +2649,12 @@ public:
     void GetAllGreaterV(const int& KeyId, const uint64& StartWordId, TUInt64V& AllGreaterV);
     /// Get all words from a key that are smaller than `startWordId
     void GetAllLessV(const int& KeyId, const uint64& StartWordId, TUInt64V& AllLessV);
+    /// Get all words from a key that are greater than `startWordStr', which does not have to be
+    /// in the vocabulary. Only keys sorted by string or number; others have no order for it
+    void GetAllGreaterV(const int& KeyId, const TStr& StartWordStr, TUInt64V& AllGreaterV);
+    /// Get all words from a key that are smaller than `startWordStr', which does not have to be
+    /// in the vocabulary. Only keys sorted by string or number; others have no order for it
+    void GetAllLessV(const int& KeyId, const TStr& StartWordStr, TUInt64V& AllLessV);
 
     /// Get tokenizer from a key
     const PTokenizer& GetTokenizer(const int& KeyId) const;
@@ -2660,6 +2683,9 @@ private:
     TQueryCmpType CmpType;
     /// Max difference between individual words in WordIdV (for text position query)
     TIntV MaxPosDiffV;
+    /// Min difference between individual words in WordIdV (for text position query,
+    /// forward matches only). Empty means 1 between all words
+    TIntV MinPosDiffV;
 
     /// Geographic coordinates (for location query)
     TFltPr Loc;
@@ -2760,6 +2786,10 @@ public:
     /// Create new inverted index leaf query using positional index and specific max position differences
     TQueryItem(const TWPt<TBase>& Base, const TStr& StoreNm, const TStr& KeyNm,
         const TUInt64V& WordIdV, const TIntV& _MaxPosDiffV);
+    /// Create new inverted index leaf query using positional index and specific min and max
+    /// position differences (consecutive words in WordIdV are between Min and Max positions apart)
+    TQueryItem(const TWPt<TBase>& Base, const TStr& StoreNm, const TStr& KeyNm,
+        const TUInt64V& WordIdV, const TIntV& _MinPosDiffV, const TIntV& _MaxPosDiffV);
     /// New leaf location query (limit always required, range used when positive)
     TQueryItem(const TWPt<TBase>& Base, const int& _KeyId,
         const TFltPr& _Loc, const int& _LocLimit, const double& _LocRadius);
@@ -2868,6 +2898,8 @@ public:
 
     /// Get max difference between words in position search
     const TIntV& GetMaxPosDiff() const { return MaxPosDiffV; }
+    /// Get min difference between words in position search (empty means 1)
+    const TIntV& GetMinPosDiff() const { return MinPosDiffV; }
 
     /// Get location (for location queries)
     const TFltPr& GetLoc() const { return Loc; }
@@ -3352,7 +3384,11 @@ public:
         /// are in the intersection and we keep the position from Item (bigger)
         /// which makes it easier to intersect with the next word.
         /// TotalMatchingDiff will on return contain the sum of differences in the document mentions between the two searched terms
-        TQmGixItemPos Intersect(const TQmGixItemPos& Item, const int& MaxDiff, int& TotalMatchingDiff) const;
+        TQmGixItemPos Intersect(const TQmGixItemPos& Item, const int& MaxDiff, int& TotalMatchingDiff) const { return Intersect(Item, 1, MaxDiff, TotalMatchingDiff); }
+        /// Same as above, but for MaxDiff > 0 the Item position must also be at least MinDiff
+        /// ahead of this (MinDiff == MaxDiff asks for an exact distance, e.g. a phrase whose
+        /// stop words left position gaps in the index). MinDiff is ignored for NEAR (MaxDiff < 0)
+        TQmGixItemPos Intersect(const TQmGixItemPos& Item, const int& MinDiff, const int& MaxDiff, int& TotalMatchingDiff) const;
 
         /// since we can have multiple items with same record id, two items are same if they have same record id and have the matching first position
         /// each position can appear only once for the same record.
@@ -3533,7 +3569,10 @@ private:
     void DoJoinQueryTiny(const int& KeyId, const TUInt64V& RecIdV, TUInt64IntKdV& RecIdFqV) const;
 
     /// Execute Position query. Result is vector of record ids and frequency of phrase occurences.
-    void DoQueryPos(const int& KeyId, const TUInt64V& WordIdV, const TIntV& MaxDiffV, TUInt64IntKdV& RecIdFqV) const;
+    void DoQueryPos(const int& KeyId, const TUInt64V& WordIdV, const TIntV& MaxDiffV, TUInt64IntKdV& RecIdFqV) const {
+        DoQueryPos(KeyId, WordIdV, TIntV(), MaxDiffV, RecIdFqV); }
+    /// Same as above, with minimum distances between the words (empty MinDiffV means 1 everywhere)
+    void DoQueryPos(const int& KeyId, const TUInt64V& WordIdV, const TIntV& MinDiffV, const TIntV& MaxDiffV, TUInt64IntKdV& RecIdFqV) const;
 
     /// method that computes the GixItemPos items for the provided list of words
     void ComputeWordItemPos(const int& KeyId, const TUInt64V& WordIdV, const uint64& RecId, TVec<TPair<TUInt64, TQmGixItemPos>>& WordIdPosPrV);
@@ -3683,7 +3722,10 @@ public:
 
     /// Search text position inverted index where given words are MaxDiff appart.
     PRecSet SearchTextPos(const TWPt<TBase>& Base, const int& KeyId,
-        const TUInt64V& WordIdV, const TIntV& MaxDiffV) const;
+        const TUInt64V& WordIdV, const TIntV& MaxDiffV) const { return SearchTextPos(Base, KeyId, WordIdV, TIntV(), MaxDiffV); }
+    /// Same as above, where the words are also at least MinDiff apart (empty MinDiffV means 1 everywhere)
+    PRecSet SearchTextPos(const TWPt<TBase>& Base, const int& KeyId,
+        const TUInt64V& WordIdV, const TIntV& MinDiffV, const TIntV& MaxDiffV) const;
 
     /// Do geo-location range (in meters) search
     PRecSet SearchGeoRange(const TWPt<TBase>& Base, const int& KeyId,

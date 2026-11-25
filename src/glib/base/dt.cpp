@@ -231,7 +231,9 @@ double TRnd::GetPoissonDev(const double &Mean)
 double TRnd::GetBinomialDev(const double &Prb, const int &Trials)
 {
     int j;
-    static int nold = (-1);
+    // thread_local like the cache below: a shared nold could tell a thread that
+    // its own en/oldg were already computed for Trials
+    static thread_local int nold = (-1);
     double am, em, g, angle, p, bnl, sq, t, y;
     static thread_local double pold = (-1.0), pc, plog, pclog, en, oldg;
 
@@ -829,8 +831,9 @@ void TChA::Resize(const int &_MxBfL)
     // Reserve new buffer
     char *NewBf = new char[MxBfL + 1];
     IAssert(NewBf != NULL);
-    // Copy old contents ...
-    strcpy(NewBf, Bf);
+    // Copy old contents (all BfL bytes and the terminator: strcpy would stop at
+    // an embedded NUL while BfL still counts the bytes after it) ...
+    memcpy(NewBf, Bf, BfL + 1);
     // and delete old buffer
     delete[] Bf;
     Bf = NewBf;
@@ -856,7 +859,8 @@ TChA &TChA::operator=(const TChA &ChA)
             Bf = new char[(MxBfL = ChA.BfL) + 1];
         }
         BfL = ChA.BfL;
-        strcpy(Bf, ChA.CStr());
+        // all BfL bytes, also those after an embedded NUL
+        memcpy(Bf, ChA.CStr(), BfL + 1);
     }
     return *this;
 }
@@ -899,7 +903,10 @@ TChA &TChA::operator+=(const TMem &Mem)
 TChA &TChA::operator+=(const TChA &ChA)
 {
     Resize(BfL + ChA.Len());
-    strcpy(Bf + BfL, ChA.CStr());
+    // all Len() bytes and the terminator: strcpy would stop at an embedded NUL while
+    // BfL still counts the bytes after it, leaving them and the terminator unwritten.
+    // memmove: in A += A the source's terminator is the first byte written
+    memmove(Bf + BfL, ChA.CStr(), ChA.Len() + 1);
     BfL += ChA.Len();
     return *this;
 }

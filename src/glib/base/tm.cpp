@@ -1790,6 +1790,32 @@ TTm TTm::GetTmFromWebLogDateTimeStr(const TStr &DateTimeStr, const char DateSepC
                                     const char DateTimeSepCh)
 {
     int DateTimeStrLen = DateTimeStr.Len();
+    // a UTC designator ("Z") or offset ("+hh:mm", "-hh:mm", "+hhmm", "-hhmm") after
+    // the time is cut off and the offset applied at the end, so the result is UTC;
+    // left in place it was parsed into the seconds or milliseconds, which zeroed
+    // the seconds and dropped the offset
+    int OffsetMins = 0;
+    const int TimeChN = DateTimeStr.SearchCh(DateTimeSepCh);
+    if (TimeChN != -1 && DateTimeStrLen > TimeChN + 1) {
+        const char LastCh = DateTimeStr[DateTimeStrLen - 1];
+        if (LastCh == 'Z' || LastCh == 'z') {
+            DateTimeStrLen--;
+        }
+        else if (DateTimeStrLen - 5 > TimeChN) {
+            const int SignChN = DateTimeStrLen - (DateTimeStr[DateTimeStrLen - 3] == ':' ? 6 : 5);
+            const char SignCh = DateTimeStr[SignChN];
+            const char H1 = DateTimeStr[SignChN + 1], H2 = DateTimeStr[SignChN + 2];
+            const char M1 = DateTimeStr[DateTimeStrLen - 2], M2 = DateTimeStr[DateTimeStrLen - 1];
+            // a sign that is also a separator ("hh-mm-ss") is not an offset
+            if (SignChN > TimeChN && (SignCh == '+' || SignCh == '-') &&
+                SignCh != TimeSepCh && SignCh != MSecSepCh &&
+                TCh::IsNum(H1) && TCh::IsNum(H2) && TCh::IsNum(M1) && TCh::IsNum(M2)) {
+                OffsetMins = ((H1 - '0') * 10 + (H2 - '0')) * 60 + (M1 - '0') * 10 + (M2 - '0');
+                if (SignCh == '-') { OffsetMins = -OffsetMins; }
+                DateTimeStrLen = SignChN;
+            }
+        }
+    }
     // year
     TChA ChA;
     int ChN = 0;
@@ -1868,6 +1894,13 @@ TTm TTm::GetTmFromWebLogDateTimeStr(const TStr &DateTimeStr, const char DateSepC
     TTm Tm;
     if ((YearN != -1) && (MonthN != -1) && (DayN != -1)) {
         Tm = TTm(YearN, MonthN, DayN, -1, HourN, MinN, SecN, MSecN);
+        // UTC = local time - offset
+        if (OffsetMins > 0) {
+            Tm.SubTime(0, OffsetMins);
+        }
+        else if (OffsetMins < 0) {
+            Tm.AddTime(0, -OffsetMins);
+        }
     }
     // return time
     return Tm;

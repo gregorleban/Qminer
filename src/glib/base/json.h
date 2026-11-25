@@ -32,11 +32,20 @@ private:
   /// tokens: doubles silently round integers above 2^53 (large ids). Transient -
   /// deliberately NOT part of the binary Save/Load format
   TBool ExactIntP;
+  /// the exact value is a uint64 above the int64 range; ExactInt holds its bit
+  /// pattern (no extra 8 bytes per value for this rare case)
+  TBool ExactUIntP;
   TInt64 ExactInt;
   TStr Str;
   TJsonValV ValV;
   THash<TStr, PJsonVal> KeyValH;
   UndefCopyAssign(TJsonVal);
+  /// double -> integer for the getters: clamps to the type's range (NaN gives 0)
+  /// instead of the undefined out-of-range cast
+  static int64 GetInt64FromNum(const double& Num);
+  static uint64 GetUInt64FromNum(const double& Num);
+  /// GetValFromLx with the nesting depth of the value (capped, see json.cpp)
+  static PJsonVal GetValFromLx(TILx& Lx, const int& Depth);
 public:
   TJsonVal(): JsonValType(jvtUndef){}
   static PJsonVal New(){
@@ -52,10 +61,14 @@ public:
   // putting value
   void PutNull(){JsonValType=jvtNull;}
   void PutBool(const bool& BoolArg){ JsonValType = jvtBool; Bool = BoolArg; }
-  void PutNum(const double& _Num){JsonValType=jvtNum; Num=_Num; ExactIntP=false; ExactInt=0;}
+  void PutNum(const double& _Num){JsonValType=jvtNum; Num=_Num; ExactIntP=false; ExactUIntP=false; ExactInt=0;}
   /// Number with an exact integer value (used by the parser for integer tokens)
   void PutExactIntNum(const int64& _ExactInt){
-    JsonValType=jvtNum; Num=(double)_ExactInt; ExactIntP=true; ExactInt=_ExactInt;}
+    JsonValType=jvtNum; Num=(double)_ExactInt; ExactIntP=true; ExactUIntP=false; ExactInt=_ExactInt;}
+  /// Number with an exact unsigned integer value
+  void PutExactUInt64Num(const uint64& _ExactUInt){
+    if (_ExactUInt<=uint64(TInt64::Mx)){PutExactIntNum(int64(_ExactUInt)); return;}
+    JsonValType=jvtNum; Num=(double)_ExactUInt; ExactIntP=true; ExactUIntP=true; ExactInt=int64(_ExactUInt);}
   void PutStr(const TStr& _Str){JsonValType=jvtStr; Str=_Str;}
   void PutArr(){JsonValType=jvtArr;}
   void AddToArr(const PJsonVal& Val){
@@ -74,8 +87,11 @@ public:
   void AddToObj(const TStr& KeyNm, const PJsonVal& Val);
   void AddToObj(const TStr& KeyNm, const int& Val){ AddToObj(KeyNm, NewNum((double)Val)); }
   void AddToObj(const TStr& KeyNm, const uint& Val){ AddToObj(KeyNm, NewNum((double)Val)); }
-  void AddToObj(const TStr& KeyNm, const uint64& Val){ AddToObj(KeyNm, NewNum((double)Val)); }
-  void AddToObj(const TStr& KeyNm, const int64& Val) { AddToObj(KeyNm, NewNum((double)Val)); }
+  // 64-bit integers are kept exact (a double rounds them above 2^53)
+  void AddToObj(const TStr& KeyNm, const uint64& Val){
+    PJsonVal NumVal=New(); NumVal->PutExactUInt64Num(Val); AddToObj(KeyNm, NumVal); }
+  void AddToObj(const TStr& KeyNm, const int64& Val) {
+    PJsonVal NumVal=New(); NumVal->PutExactIntNum(Val); AddToObj(KeyNm, NumVal); }
   void AddToObj(const TStr& KeyNm, const double& Val){ AddToObj(KeyNm, NewNum(Val)); }
   void AddToObj(const TStr& KeyNm, const double& Val1, const double& Val2){ AddToObj(KeyNm, NewArr(Val1, Val2)); }
   void AddToObj(const TStr& KeyNm, const TStr& Val){ AddToObj(KeyNm, NewStr(Val)); }
@@ -131,11 +147,12 @@ public:
   double GetNum() const {EAssert(IsNum()); return Num;}
   int GetInt() const {EAssert(IsNum()); return TFlt::Round(Num);}
   uint64 GetUInt64() const {EAssert(IsNum());
-    if (ExactIntP) { return (uint64)ExactInt.Val; }
-    // a huge positive double cast through int64 was UB - cast directly when >= 0
-    return (Num >= 0) ? (uint64)(double)Num : (uint64)(int64)(double)Num;}
+    if (ExactIntP) { return (uint64)ExactInt.Val; } // also the ExactUIntP bit pattern
+    return GetUInt64FromNum(Num);}
   uint GetUInt() const { EAssert(IsNum()); return uint(Num); }
-  int64 GetInt64() const { EAssert(IsNum()); return ExactIntP ? ExactInt.Val : int64(Num); }
+  int64 GetInt64() const { EAssert(IsNum());
+    if (ExactIntP) { return ExactUIntP ? TInt64::Mx : ExactInt.Val; }
+    return GetInt64FromNum(Num); }
   const TStr& GetStr() const {EAssert(IsStr()); return Str;}
   uint64 GetTmMSecs() const { return TTm::GetMSecsFromTm(GetTm()); }
   TTm GetTm() const;
@@ -190,9 +207,11 @@ public:
   void GetObjStrV(const TStr& Key, TStrV& StrV) const;
   void GetObjStrV(const char *Key, TStrV& StrV) const;
 
-  // removing value
-  void DelObjKey(const TStr& Key) { EAssert(IsObj()); KeyValH.DelIfKey(Key); /*KeyValH.Defrag();*/ }
-  void DelObjKey(const char *Key) { EAssert(IsObj()); KeyValH.DelIfKey(Key); /*KeyValH.Defrag();*/ }
+  // removing value; a deletion leaves an empty hash slot, which the index-based
+  // GetObjKey(int)/GetObjKeyVal would return - defragmenting (it keeps the key
+  // order) makes key index N the N-th key again
+  void DelObjKey(const TStr& Key) { EAssert(IsObj()); if (KeyValH.DelIfKey(Key)) { KeyValH.Defrag(); } }
+  void DelObjKey(const char *Key) { EAssert(IsObj()); if (KeyValH.DelIfKey(Key)) { KeyValH.Defrag(); } }
   void DelArrVal(const int& ValN) { EAssert(IsArr()); ValV.Del(ValN); }
 
   // validation

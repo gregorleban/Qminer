@@ -284,6 +284,13 @@ TGBlobBs::TGBlobBs(const TStr& BlobBsFNm, const TFAccess& _Access, const int& _M
         case faCreate:
             File=TFRnd::New(NrBlobBsFNm, faCreate, true); break;
         case faUpdate:
+            // never create a missing file either: a segment recreated empty hands
+            // out the addresses of its lost blobs again, so the old blob pointers
+            // into it would silently read other blobs. New segments are created
+            // with faCreate (TMBlobBs::PutBlob)
+            EAssertR(TFile::Exists(NrBlobBsFNm),
+                "Blob base file opened for update does not exist: " + NrBlobBsFNm);
+            File=TFRnd::New(NrBlobBsFNm, faUpdate, false); break;
         case faRestore:
             File=TFRnd::New(NrBlobBsFNm, faUpdate, true); break;
         case faRdOnly:
@@ -295,6 +302,9 @@ TGBlobBs::TGBlobBs(const TStr& BlobBsFNm, const TFAccess& _Access, const int& _M
     }
     EAssertR(!(Access==faRdOnly && File->Empty()),
         "Empty blob base file opened read-only: " + NrBlobBsFNm);
+    // same for update: an existing blob base file always holds at least its header
+    EAssertR(!(Access==faUpdate && File->Empty()),
+        "Empty blob base file opened for update: " + NrBlobBsFNm);
     if (File->Empty()){
         File->SetFPos(0);
         PutVersionStr(File);
@@ -653,7 +663,11 @@ TMBlobBs::TMBlobBs(const TStr& BlobBsFNm, const TFAccess& _Access, const int& _M
             if (TFile::Exists(GetMainFNm(NrFPath, NrFMid))){
                 // load main file
                 int _Segs; LoadMain(_Segs);
-                // load segment-files which exist
+                // load segment-files which exist. Segments past the count in the main
+                // file can exist after a crash (the main file is saved on close only),
+                // but every segment it lists must exist: dropping a missing one and all
+                // after it would let PutBlob recreate it empty, and the old blob pointers
+                // into those segments would silently read other blobs
                 Segs=0;
                 forever {
                     // get segment file-name
@@ -663,6 +677,9 @@ TMBlobBs::TMBlobBs(const TStr& BlobBsFNm, const TFAccess& _Access, const int& _M
                         SegV.Add(TGBlobBs::New(SegFNm, Access, MxSegLen));
                         Segs++;
                     } else {
+                        EAssertR(Segs >= _Segs, TStr::Fmt("Blob base segment %s is missing "
+                            "(the main file lists %d segments) - restore it from a backup",
+                            SegFNm.CStr(), _Segs));
                         break;
                     }
                 }

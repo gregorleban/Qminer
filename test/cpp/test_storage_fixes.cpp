@@ -166,6 +166,553 @@ TEST(StorageFixesTests, MemoStaleAfterSetFieldStr)
     TDir::DelNonEmptyDir(FPath);
 }
 
+namespace {
+
+// ST1 (2026-11-12 review): an update whose JSON holds the primary field and grows the
+// record past its slot moves the record. Before the fix, UpdateRec read the primary key
+// back through the GetPgBf memo of the freed slot; the assert was swallowed by AddRec and
+// the primary-map entry, already removed, was never added back, so the next AddRec with
+// the same key created a duplicate record (in ER: a duplicate source after a restore).
+// The texts stay inline: a value over 2048 bytes (MxToastLen, PG_PAGE_SIZE / 4) is TOAST-ed,
+// which leaves only a pointer in the record, so the record would not grow and never move
+void CheckUpdateThatMovesRecord(const TStr& FPath, const TStr& StoreLoc)
+{
+    FreshDir(FPath);
+    EnsureQmEnv();
+    const TStr SchemaStr = TStr::Fmt(
+        "[{ \"name\": \"MoveStore\","
+        "   \"options\": { \"type\": \"paged\" },"
+        "   \"fields\": [ { \"name\": \"Name\", \"type\": \"string\", \"primary\": true, \"store\": \"%s\" },"
+        "                 { \"name\": \"Text\", \"type\": \"string\", \"store\": \"%s\" } ]"
+        "}]", StoreLoc.CStr(), StoreLoc.CStr());
+    // ~500-byte records fill each 8 KB page to within a few hundred bytes, so growing one
+    // of them to ~1800 bytes cannot stay on its page
+    const int Recs = 50, ShortLen = 500, LongLen = 1800;
+    TStrV NameV, TextV;
+    for (int RecN = 0; RecN < Recs; RecN++) {
+        NameV.Add(TStr::Fmt("rec%d", RecN));
+        TextV.Add(MakeLongStr(ShortLen, RecN));
+    }
+    // pages of the section that holds the records (TPgBlob::Put moves a record that no
+    // longer fits its page to a newly created page)
+    const TStr SectionNm = (StoreLoc == "memory") ? "mem_storage" : "blob_storage";
+    TUInt64V RecIdV;
+    {
+        PBase Base = TStorage::NewBase(FPath, TJsonVal::GetValFromStr(SchemaStr), 10000000, 10000000, true);
+        TWPt<TStore> Store = Base->GetStoreByStoreNm("MoveStore");
+        const int NameId = Store->GetFieldId("Name");
+        const int TextId = Store->GetFieldId("Text");
+        auto GetPages = [&]() { return Store->GetStats()->GetObjKey(SectionNm)->GetObjInt("loaded_pages"); };
+        for (int RecN = 0; RecN < Recs; RecN++) {
+            PJsonVal RecVal = TJsonVal::NewObj();
+            RecVal->AddToObj("Name", NameV[RecN]);
+            RecVal->AddToObj("Text", TextV[RecN]);
+            RecIdV.Add(Store->AddRec(RecVal));
+        }
+        ASSERT_EQ(Recs, (int)Store->GetRecs());
+
+        // AddRec of an existing key updates the record (the way ER restores a source):
+        // prime the memo with the record, then grow it far past its slot
+        const uint64 Rec10 = RecIdV[10];
+        EXPECT_EQ(TextV[10], Store->GetFieldStr(Rec10, TextId));
+        TextV[10] = MakeLongStr(LongLen, 3);
+        PJsonVal UpdateVal = TJsonVal::NewObj();
+        UpdateVal->AddToObj("Name", NameV[10]);
+        UpdateVal->AddToObj("Text", TextV[10]);
+        const int PagesBefore = GetPages();
+        EXPECT_EQ(Rec10, Store->AddRec(UpdateVal));
+        // the update must really have moved the record, or this test checks nothing
+        EXPECT_GT(GetPages(), PagesBefore);
+        // the record reads back right away and is still found by its key
+        EXPECT_EQ(TextV[10], Store->GetFieldStr(Rec10, TextId));
+        EXPECT_EQ(NameV[10], Store->GetFieldStr(Rec10, NameId));
+        ASSERT_TRUE(Store->IsRecNm(NameV[10]));
+        EXPECT_EQ(Rec10, Store->GetRecId(NameV[10]));
+
+        // UpdateRec that grows the record and changes its key
+        const uint64 Rec11 = RecIdV[11];
+        EXPECT_EQ(TextV[11], Store->GetFieldStr(Rec11, TextId));
+        NameV[11] = "rec11-renamed"; TextV[11] = MakeLongStr(LongLen, 4);
+        UpdateVal = TJsonVal::NewObj();
+        UpdateVal->AddToObj("Name", NameV[11]);
+        UpdateVal->AddToObj("Text", TextV[11]);
+        Store->UpdateRec(Rec11, UpdateVal);
+        EXPECT_EQ(TextV[11], Store->GetFieldStr(Rec11, TextId));
+        EXPECT_EQ(NameV[11], Store->GetFieldStr(Rec11, NameId));
+        EXPECT_FALSE(Store->IsRecNm("rec11"));
+        ASSERT_TRUE(Store->IsRecNm(NameV[11]));
+        EXPECT_EQ(Rec11, Store->GetRecId(NameV[11]));
+
+        // shrink the first record so its large slot can be reused, and grow a neighbour:
+        // a stale memo would now read the wrong record
+        const uint64 Rec12 = RecIdV[12];
+        EXPECT_EQ(TextV[10], Store->GetFieldStr(Rec10, TextId));
+        TextV[10] = "short";
+        UpdateVal = TJsonVal::NewObj();
+        UpdateVal->AddToObj("Name", NameV[10]);
+        UpdateVal->AddToObj("Text", TextV[10]);
+        EXPECT_EQ(Rec10, Store->AddRec(UpdateVal));
+        TextV[12] = MakeLongStr(LongLen, 5);
+        UpdateVal = TJsonVal::NewObj();
+        UpdateVal->AddToObj("Name", NameV[12]);
+        UpdateVal->AddToObj("Text", TextV[12]);
+        EXPECT_EQ(Rec12, Store->AddRec(UpdateVal));
+        EXPECT_EQ(TextV[10], Store->GetFieldStr(Rec10, TextId));
+        EXPECT_EQ(TextV[12], Store->GetFieldStr(Rec12, TextId));
+
+        // adding a key again finds its record instead of adding a duplicate
+        PJsonVal KeyVal = TJsonVal::NewObj(); KeyVal->AddToObj("Name", NameV[10]);
+        EXPECT_EQ(Rec10, Store->AddRec(KeyVal));
+        EXPECT_EQ(Recs, (int)Store->GetRecs());
+        for (int RecN = 0; RecN < Recs; RecN++) {
+            const uint64 RecId = RecIdV[RecN];
+            EXPECT_EQ(RecId, Store->GetRecId(NameV[RecN])) << RecN;
+            EXPECT_EQ(NameV[RecN], Store->GetFieldStr(RecId, NameId)) << RecN;
+            EXPECT_EQ(TextV[RecN], Store->GetFieldStr(RecId, TextId)) << RecN;
+        }
+        TStorage::SaveBase(Base);
+    }
+    // the primary map is saved with the moved records
+    {
+        PBase Base = TStorage::LoadBase(FPath, faRdOnly, 10000000, 10000000);
+        TWPt<TStore> Store = Base->GetStoreByStoreNm("MoveStore");
+        const int NameId = Store->GetFieldId("Name");
+        const int TextId = Store->GetFieldId("Text");
+        ASSERT_EQ(Recs, (int)Store->GetRecs());
+        for (int RecN = 0; RecN < Recs; RecN++) {
+            const uint64 RecId = RecIdV[RecN];
+            ASSERT_TRUE(Store->IsRecNm(NameV[RecN])) << RecN;
+            EXPECT_EQ(RecId, Store->GetRecId(NameV[RecN])) << RecN;
+            EXPECT_EQ(NameV[RecN], Store->GetFieldStr(RecId, NameId)) << RecN;
+            EXPECT_EQ(TextV[RecN], Store->GetFieldStr(RecId, TextId)) << RecN;
+        }
+    }
+    TDir::DelNonEmptyDir(FPath);
+}
+
+} // namespace
+
+// ER keeps its primary keys in the memory section
+TEST(StorageFixesTests, UpdateThatMovesRecordKeepsPrimaryKeyInMemory)
+{
+    CheckUpdateThatMovesRecord("./storage_fixes_move_mem/", "memory");
+}
+
+TEST(StorageFixesTests, UpdateThatMovesRecordKeepsPrimaryKeyOnDisk)
+{
+    CheckUpdateThatMovesRecord("./storage_fixes_move_disk/", "cache");
+}
+
+namespace {
+
+// ST2 (2026-11-12 review): an update that fails half-way (a mistyped JSON value) must leave
+// the record and its primary-map entry as they were, and AddRec must report the error.
+// Before the fix UpdateRec removed the primary-map entry first and stored the disk section
+// before serializing the memory section, and AddRec logged the error and returned
+// TUInt64::Mx: the key was lost (the next AddRec with it created a duplicate) and the
+// record kept half of the update. The in-place path (fixed-length fields only) wrote to
+// the live page and could keep the fields before the failing one
+void CheckFailedUpdateKeepsRecord(const TStr& FPath, const TStr& OptionsStr)
+{
+    FreshDir(FPath);
+    EnsureQmEnv();
+    const TStr SchemaStr = TStr::Fmt(
+        "[{ \"name\": \"FailStore\",%s"
+        "   \"fields\": [ { \"name\": \"Name\", \"type\": \"string\", \"primary\": true, \"store\": \"memory\" },"
+        "                 { \"name\": \"Num1\", \"type\": \"int\", \"store\": \"memory\" },"
+        "                 { \"name\": \"Num2\", \"type\": \"int\", \"store\": \"memory\" },"
+        "                 { \"name\": \"Text\", \"type\": \"string\", \"store\": \"cache\" } ]"
+        "}]", OptionsStr.CStr());
+    const int Recs = 10;
+    TUInt64V RecIdV;
+    {
+        PBase Base = TStorage::NewBase(FPath, TJsonVal::GetValFromStr(SchemaStr), 10000000, 10000000, true);
+        TWPt<TStore> Store = Base->GetStoreByStoreNm("FailStore");
+        const int Num1Id = Store->GetFieldId("Num1");
+        const int Num2Id = Store->GetFieldId("Num2");
+        const int TextId = Store->GetFieldId("Text");
+        for (int RecN = 0; RecN < Recs; RecN++) {
+            PJsonVal RecVal = TJsonVal::NewObj();
+            RecVal->AddToObj("Name", TStr::Fmt("rec%d", RecN));
+            RecVal->AddToObj("Num1", RecN);
+            RecVal->AddToObj("Num2", RecN);
+            RecVal->AddToObj("Text", TStr::Fmt("text%d", RecN));
+            RecIdV.Add(Store->AddRec(RecVal));
+        }
+        ASSERT_EQ(Recs, (int)Store->GetRecs());
+
+        // upsert of an existing key: the disk section (Text) is valid, the memory section
+        // fails on Num1
+        PJsonVal BadVal = TJsonVal::NewObj();
+        BadVal->AddToObj("Name", "rec5");
+        BadVal->AddToObj("Text", "changed5");
+        BadVal->AddToObj("Num1", "not a number");
+        EXPECT_ANY_THROW(Store->AddRec(BadVal));
+        ASSERT_TRUE(Store->IsRecNm("rec5"));
+        EXPECT_EQ((uint64)RecIdV[5], Store->GetRecId("rec5"));
+        EXPECT_EQ(TStr("text5"), Store->GetFieldStr(RecIdV[5], TextId));
+        EXPECT_EQ(5, Store->GetFieldInt(RecIdV[5], Num1Id));
+
+        // fixed-length fields only (the in-place path of a paged store), failing on the second
+        PJsonVal BadVal2 = TJsonVal::NewObj();
+        BadVal2->AddToObj("Num1", 77);
+        BadVal2->AddToObj("Num2", "not a number");
+        EXPECT_ANY_THROW(Store->UpdateRec(RecIdV[6], BadVal2));
+        EXPECT_EQ(6, Store->GetFieldInt(RecIdV[6], Num1Id));
+        EXPECT_EQ(6, Store->GetFieldInt(RecIdV[6], Num2Id));
+
+        // valid updates still go through, by key and in place
+        PJsonVal GoodVal = TJsonVal::NewObj();
+        GoodVal->AddToObj("Name", "rec7");
+        GoodVal->AddToObj("Text", "changed7");
+        GoodVal->AddToObj("Num1", 70);
+        EXPECT_EQ((uint64)RecIdV[7], Store->AddRec(GoodVal));
+        PJsonVal GoodVal2 = TJsonVal::NewObj();
+        GoodVal2->AddToObj("Num2", 80);
+        Store->UpdateRec(RecIdV[8], GoodVal2);
+        EXPECT_EQ(TStr("changed7"), Store->GetFieldStr(RecIdV[7], TextId));
+        EXPECT_EQ(70, Store->GetFieldInt(RecIdV[7], Num1Id));
+        EXPECT_EQ(80, Store->GetFieldInt(RecIdV[8], Num2Id));
+
+        // the key still finds its record instead of adding a duplicate
+        PJsonVal KeyVal = TJsonVal::NewObj(); KeyVal->AddToObj("Name", "rec5");
+        EXPECT_EQ((uint64)RecIdV[5], Store->AddRec(KeyVal));
+        EXPECT_EQ(Recs, (int)Store->GetRecs());
+        TStorage::SaveBase(Base);
+    }
+    // the primary map saved on close still has every key
+    {
+        PBase Base = TStorage::LoadBase(FPath, faRdOnly, 10000000, 10000000);
+        TWPt<TStore> Store = Base->GetStoreByStoreNm("FailStore");
+        const int Num1Id = Store->GetFieldId("Num1");
+        const int TextId = Store->GetFieldId("Text");
+        ASSERT_EQ(Recs, (int)Store->GetRecs());
+        for (int RecN = 0; RecN < Recs; RecN++) {
+            ASSERT_TRUE(Store->IsRecNm(TStr::Fmt("rec%d", RecN))) << RecN;
+            EXPECT_EQ((uint64)RecIdV[RecN], Store->GetRecId(TStr::Fmt("rec%d", RecN))) << RecN;
+        }
+        EXPECT_EQ(TStr("text5"), Store->GetFieldStr(RecIdV[5], TextId));
+        EXPECT_EQ(5, Store->GetFieldInt(RecIdV[5], Num1Id));
+        EXPECT_EQ(6, Store->GetFieldInt(RecIdV[6], Num1Id));
+        EXPECT_EQ(TStr("changed7"), Store->GetFieldStr(RecIdV[7], TextId));
+    }
+    TDir::DelNonEmptyDir(FPath);
+}
+
+} // namespace
+
+TEST(StorageFixesTests, FailedUpdateKeepsRecordAndKeyPaged)
+{
+    CheckFailedUpdateKeepsRecord("./storage_fixes_failupd_paged/", " \"options\": { \"type\": \"paged\" },");
+}
+
+TEST(StorageFixesTests, FailedUpdateKeepsRecordAndKeyGeneric)
+{
+    CheckFailedUpdateKeepsRecord("./storage_fixes_failupd_generic/", "");
+}
+
+// ST3 (2026-11-12 review): UpdateRec (and AddRec of an existing key) replacing a TOAST-ed value
+// (over 2048 bytes) never freed the old value, so repeated upserts grew the page blob by
+// the full value each time. Each replaced value is now freed once the new record is stored
+TEST(StorageFixesTests, UpdateRecFreesReplacedToast)
+{
+    const TStr FPath = "./storage_fixes_toast/";
+    FreshDir(FPath);
+    EnsureQmEnv();
+    const TStr SchemaStr =
+        "[{ \"name\": \"ToastStore\","
+        "   \"options\": { \"type\": \"paged\" },"
+        "   \"fields\": [ { \"name\": \"Name\", \"type\": \"string\", \"primary\": true, \"store\": \"memory\" },"
+        "                 { \"name\": \"Text\", \"type\": \"string\", \"store\": \"cache\" } ]"
+        "}]";
+    const int Updates = 100, TextLen = 3000;
+    TStr Text0, Text1;
+    uint64 Rec0, Rec1;
+    {
+        PBase Base = TStorage::NewBase(FPath, TJsonVal::GetValFromStr(SchemaStr), 10000000, 10000000, true);
+        TWPt<TStore> Store = Base->GetStoreByStoreNm("ToastStore");
+        const int TextId = Store->GetFieldId("Text");
+        auto GetPages = [&]() { return Store->GetStats()->GetObjKey("blob_storage")->GetObjInt("loaded_pages"); };
+        Text0 = MakeLongStr(TextLen, 0); Text1 = MakeLongStr(TextLen, 1);
+        PJsonVal RecVal = TJsonVal::NewObj();
+        RecVal->AddToObj("Name", "rec0"); RecVal->AddToObj("Text", Text0);
+        Rec0 = Store->AddRec(RecVal);
+        RecVal = TJsonVal::NewObj();
+        RecVal->AddToObj("Name", "rec1"); RecVal->AddToObj("Text", Text1);
+        Rec1 = Store->AddRec(RecVal);
+        const int PagesBefore = GetPages();
+        for (int UpdN = 1; UpdN <= Updates; UpdN++) {
+            Text0 = MakeLongStr(TextLen, UpdN + 1);
+            PJsonVal UpdVal = TJsonVal::NewObj();
+            UpdVal->AddToObj("Name", "rec0"); UpdVal->AddToObj("Text", Text0);
+            if (UpdN % 2 == 0) {
+                EXPECT_EQ(Rec0, Store->AddRec(UpdVal));
+            } else {
+                Store->UpdateRec(Rec0, UpdVal);
+            }
+        }
+        EXPECT_EQ(Text0, Store->GetFieldStr(Rec0, TextId));
+        EXPECT_EQ(Text1, Store->GetFieldStr(Rec1, TextId));
+        // two 3000-byte values fit a page: a leak would add a page every second update
+        // (about 50 here), freeing keeps the blob at the two or three pages it needs
+        EXPECT_LT(GetPages() - PagesBefore, 10);
+        TStorage::SaveBase(Base);
+    }
+    {
+        PBase Base = TStorage::LoadBase(FPath, faRdOnly, 10000000, 10000000);
+        TWPt<TStore> Store = Base->GetStoreByStoreNm("ToastStore");
+        const int TextId = Store->GetFieldId("Text");
+        EXPECT_EQ(Text0, Store->GetFieldStr(Rec0, TextId));
+        EXPECT_EQ(Text1, Store->GetFieldStr(Rec1, TextId));
+    }
+    TDir::DelNonEmptyDir(FPath);
+}
+
+// ST5 (2026-11-12 review): a blob base whose main file lists a segment that is missing (or
+// empty) must fail to open. faUpdate used to recreate the segment empty and hand out the
+// addresses of its lost blobs again (old blob pointers then read other blobs); faRestore
+// silently dropped the segment and every one after it
+TEST(StorageFixesTests, BlobBaseMissingSegmentFailsToOpen)
+{
+    const TStr FPath = "./storage_fixes_blobbs/";
+    FreshDir(FPath);
+    EnsureQmEnv();
+    const TStr BlobBsFNm = FPath + "segs";
+    // same naming as TMBlobBs::GetSegFNm
+    auto GetSegFNm = [&](const int& SegN) { return FPath + "segs.mbb" + TStr::GetNrNumFExt(SegN, 5); };
+    // small segments, so the blobs spread over several of them
+    const int MxSegLen = 5000, Blobs = 20;
+    TStrV ValV; TVec<TBlobPt> BlobPtV;
+    {
+        PBlobBs BlobBs = TMBlobBs::New(BlobBsFNm, faCreate, MxSegLen);
+        for (int BlobN = 0; BlobN < Blobs; BlobN++) {
+            ValV.Add(MakeLongStr(600, BlobN));
+            TMOut MOut; ValV.Last().Save(MOut);
+            BlobPtV.Add(BlobBs->PutBlob(MOut.GetSIn()));
+        }
+    }
+    ASSERT_TRUE(TFile::Exists(GetSegFNm(0)));
+    ASSERT_TRUE(TFile::Exists(GetSegFNm(1)));
+    ASSERT_TRUE(TFile::Exists(GetSegFNm(2)));
+    auto CheckBlobs = [&](const PBlobBs& BlobBs) {
+        for (int BlobN = 0; BlobN < Blobs; BlobN++) {
+            PSIn SIn = BlobBs->GetBlob(BlobPtV[BlobN]);
+            EXPECT_EQ(ValV[BlobN], TStr(*SIn)) << BlobN;
+        }
+    };
+    // intact base
+    { PBlobBs BlobBs = TMBlobBs::New(BlobBsFNm, faUpdate); CheckBlobs(BlobBs); }
+    // missing segment in the middle
+    const TStr Seg1FNm = GetSegFNm(1), Seg1BakFNm = FPath + "seg1.bak";
+    TFile::Move(Seg1FNm, Seg1BakFNm);
+    EXPECT_ANY_THROW(TMBlobBs::New(BlobBsFNm, faUpdate));
+    EXPECT_FALSE(TFile::Exists(Seg1FNm));
+    EXPECT_ANY_THROW(TMBlobBs::New(BlobBsFNm, faRestore));
+    EXPECT_FALSE(TFile::Exists(Seg1FNm));
+    // empty segment file
+    { TFOut FOut(Seg1FNm); }
+    EXPECT_ANY_THROW(TMBlobBs::New(BlobBsFNm, faUpdate));
+    TFile::Del(Seg1FNm);
+    // put back, the base opens and reads again (also in restore mode)
+    TFile::Move(Seg1BakFNm, Seg1FNm);
+    { PBlobBs BlobBs = TMBlobBs::New(BlobBsFNm, faUpdate); CheckBlobs(BlobBs); }
+    { PBlobBs BlobBs = TMBlobBs::New(BlobBsFNm, faRestore); CheckBlobs(BlobBs); }
+    TDir::DelNonEmptyDir(FPath);
+}
+
+namespace {
+
+// stores for the join tests: QArt.hasStory is a field join without a frequency field whose
+// inverse is a small index join (Article.hasStory / Story.hasArticle in ER), QArt.inEvent a
+// field join with an int16 frequency field and a small inverse index join, QEvent.tags a
+// small index join without an inverse
+const char* JoinSchemaStr =
+    "[{ \"name\": \"QArt\", \"options\": { \"type\": \"paged\" },"
+    "   \"fields\": [ { \"name\": \"Name\", \"type\": \"string\", \"primary\": true } ],"
+    "   \"joins\": [ { \"name\": \"hasStory\", \"type\": \"field\", \"store\": \"QStory\", \"inverse\": \"hasArticle\", \"storage\": \"uint-\" },"
+    "                { \"name\": \"inEvent\", \"type\": \"field\", \"store\": \"QEvent\", \"inverse\": \"hasArticle\", \"storage\": \"small\" } ] },"
+    " { \"name\": \"QStory\", \"options\": { \"type\": \"paged\" },"
+    "   \"fields\": [ { \"name\": \"Name\", \"type\": \"string\", \"primary\": true } ],"
+    "   \"joins\": [ { \"name\": \"hasArticle\", \"type\": \"index\", \"store\": \"QArt\", \"inverse\": \"hasStory\", \"storage\": \"small\" } ] },"
+    " { \"name\": \"QEvent\", \"options\": { \"type\": \"paged\" },"
+    "   \"fields\": [ { \"name\": \"Name\", \"type\": \"string\", \"primary\": true } ],"
+    "   \"joins\": [ { \"name\": \"hasArticle\", \"type\": \"index\", \"store\": \"QArt\", \"inverse\": \"inEvent\", \"storage\": \"small\" },"
+    "                { \"name\": \"tags\", \"type\": \"index\", \"store\": \"QArt\", \"storage\": \"small\" } ] }]";
+
+uint64 AddNamedRec(const TWPt<TStore>& Store, const TStr& Name)
+{
+    PJsonVal RecVal = TJsonVal::NewObj(); RecVal->AddToObj("Name", Name);
+    return Store->AddRec(RecVal);
+}
+
+} // namespace
+
+// Q1 (2026-11-12 review): the gix sums join frequencies, so re-adding a field join to its
+// current target indexed the inverse posting a second time; the later move deleted it with
+// frequency 1 and left the record listed under its old target. Same for the mirrored case
+// (an index join whose inverse is a field join) and for a changed frequency.
+// Q3: HasJoin reported a join that was deleted but not yet merged out of its itemset.
+// Q5: a small-gix frequency over 32767 wrapped to a negative delete marker
+TEST(StorageFixesTests, JoinReAddMoveAndFrequency)
+{
+    const TStr FPath = "./storage_fixes_joins/";
+    FreshDir(FPath);
+    EnsureQmEnv();
+    PBase Base = TStorage::NewBase(FPath, TJsonVal::GetValFromStr(JoinSchemaStr), 10000000, 10000000, true);
+    TWPt<TStore> ArtStore = Base->GetStoreByStoreNm("QArt");
+    TWPt<TStore> StoryStore = Base->GetStoreByStoreNm("QStory");
+    TWPt<TStore> EventStore = Base->GetStoreByStoreNm("QEvent");
+    const uint64 A0 = AddNamedRec(ArtStore, "a0"), A1 = AddNamedRec(ArtStore, "a1");
+    const uint64 S0 = AddNamedRec(StoryStore, "s0"), S1 = AddNamedRec(StoryStore, "s1");
+    const uint64 E0 = AddNamedRec(EventStore, "e0"), E1 = AddNamedRec(EventStore, "e1");
+    const int HasStoryFieldId = ArtStore->GetFieldId("hasStoryId");
+    const int InEventFieldId = ArtStore->GetFieldId("inEventId");
+    const int InEventFqFieldId = ArtStore->GetFieldId("inEventFq");
+    // the single record a join leads to and its frequency, (TUInt64::Mx, 0) when it leads nowhere
+    auto GetJoin = [&](const TWPt<TStore>& Store, const uint64& RecId, const TStr& JoinNm) {
+        PRecSet RecSet = Store->GetRec(RecId).DoJoin(Base, JoinNm);
+        EXPECT_LE(RecSet->GetRecs(), 1) << JoinNm.CStr();
+        return RecSet->Empty() ? TUInt64IntPr(TUInt64::Mx, 0) : TUInt64IntPr(RecSet->GetRecId(0), RecSet->GetRecFq(0));
+    };
+
+    // field join re-added to its current target: one posting of frequency 1
+    ArtStore->AddJoin("hasStory", A0, S0);
+    ArtStore->AddJoin("hasStory", A0, S0);
+    EXPECT_EQ(TUInt64IntPr(A0, 1), GetJoin(StoryStore, S0, "hasArticle"));
+    // moved to another story: gone from the old one. HasJoin first, before a DoJoin merges
+    // the old story's itemset
+    ArtStore->AddJoin("hasStory", A0, S1);
+    EXPECT_FALSE(StoryStore->HasJoin("hasArticle", S0));
+    EXPECT_TRUE(StoryStore->HasJoin("hasArticle", S1));
+    EXPECT_EQ(TUInt64IntPr(TUInt64::Mx, 0), GetJoin(StoryStore, S0, "hasArticle"));
+    EXPECT_EQ(TUInt64IntPr(A0, 1), GetJoin(StoryStore, S1, "hasArticle"));
+    EXPECT_EQ(S1, ArtStore->GetFieldUInt64Safe(A0, HasStoryFieldId));
+
+    // mirrored: the index join re-added from the story side, then moved back
+    StoryStore->AddJoin("hasArticle", S1, A0);
+    EXPECT_EQ(TUInt64IntPr(A0, 1), GetJoin(StoryStore, S1, "hasArticle"));
+    StoryStore->AddJoin("hasArticle", S0, A0);
+    EXPECT_FALSE(StoryStore->HasJoin("hasArticle", S1));
+    EXPECT_EQ(TUInt64IntPr(TUInt64::Mx, 0), GetJoin(StoryStore, S1, "hasArticle"));
+    EXPECT_EQ(TUInt64IntPr(A0, 1), GetJoin(StoryStore, S0, "hasArticle"));
+    EXPECT_EQ(S0, ArtStore->GetFieldUInt64Safe(A0, HasStoryFieldId));
+
+    // field join with a frequency field: re-adding keeps the frequency, a new one replaces it
+    ArtStore->AddJoin("inEvent", A1, E0, 5);
+    ArtStore->AddJoin("inEvent", A1, E0, 5);
+    EXPECT_EQ(TUInt64IntPr(A1, 5), GetJoin(EventStore, E0, "hasArticle"));
+    ArtStore->AddJoin("inEvent", A1, E0, 7);
+    EXPECT_EQ(TUInt64IntPr(A1, 7), GetJoin(EventStore, E0, "hasArticle"));
+    EXPECT_EQ(7, ArtStore->GetFieldInt64Safe(A1, InEventFqFieldId));
+    ArtStore->AddJoin("inEvent", A1, E1, 3);
+    EXPECT_EQ(TUInt64IntPr(TUInt64::Mx, 0), GetJoin(EventStore, E0, "hasArticle"));
+    EXPECT_EQ(TUInt64IntPr(A1, 3), GetJoin(EventStore, E1, "hasArticle"));
+    // mirrored with a frequency: same frequency is a no-op, a new one replaces it
+    EventStore->AddJoin("hasArticle", E1, A1, 3);
+    EXPECT_EQ(TUInt64IntPr(A1, 3), GetJoin(EventStore, E1, "hasArticle"));
+    EventStore->AddJoin("hasArticle", E1, A1, 9);
+    EXPECT_EQ(TUInt64IntPr(A1, 9), GetJoin(EventStore, E1, "hasArticle"));
+    EXPECT_EQ(E1, ArtStore->GetFieldUInt64Safe(A1, InEventFieldId));
+    EXPECT_EQ(9, ArtStore->GetFieldInt64Safe(A1, InEventFqFieldId));
+
+    // Q5: a frequency over the int16 range is clamped, and deleting it with the same
+    // frequency removes it
+    EventStore->AddJoin("tags", E0, A0, 40000);
+    EXPECT_EQ(TUInt64IntPr(A0, (int)TSInt::Mx), GetJoin(EventStore, E0, "tags"));
+    EventStore->DelJoin("tags", E0, A0, 40000);
+    EXPECT_EQ(TUInt64IntPr(TUInt64::Mx, 0), GetJoin(EventStore, E0, "tags"));
+
+    // the state survives a save and reload
+    TStorage::SaveBase(Base);
+    Base.Clr();
+    Base = TStorage::LoadBase(FPath, faRdOnly, 10000000, 10000000);
+    StoryStore = Base->GetStoreByStoreNm("QStory");
+    EventStore = Base->GetStoreByStoreNm("QEvent");
+    EXPECT_EQ(TUInt64IntPr(A0, 1), GetJoin(StoryStore, S0, "hasArticle"));
+    EXPECT_EQ(TUInt64IntPr(TUInt64::Mx, 0), GetJoin(StoryStore, S1, "hasArticle"));
+    EXPECT_EQ(TUInt64IntPr(TUInt64::Mx, 0), GetJoin(EventStore, E0, "hasArticle"));
+    EXPECT_EQ(TUInt64IntPr(A1, 9), GetJoin(EventStore, E1, "hasArticle"));
+    Base.Clr();
+    TDir::DelNonEmptyDir(FPath);
+}
+
+namespace {
+
+const char* QuerySchemaStr =
+    "[{ \"name\": \"QDoc\", \"options\": { \"type\": \"paged\" },"
+    "   \"fields\": [ { \"name\": \"Name\", \"type\": \"string\", \"primary\": true },"
+    "                 { \"name\": \"Kind\", \"type\": \"string\" },"
+    "                 { \"name\": \"Body\", \"type\": \"string\" } ],"
+    "   \"keys\": [ { \"field\": \"Kind\", \"type\": \"value\" },"
+    "               { \"field\": \"Body\", \"type\": \"text_position\" } ] }]";
+
+PBase NewQueryBase(const TStr& FPath)
+{
+    FreshDir(FPath);
+    EnsureQmEnv();
+    PBase Base = TStorage::NewBase(FPath, TJsonVal::GetValFromStr(QuerySchemaStr), 10000000, 10000000, true);
+    TWPt<TStore> Store = Base->GetStoreByStoreNm("QDoc");
+    PJsonVal RecVal = TJsonVal::NewObj();
+    RecVal->AddToObj("Name", "d0");
+    RecVal->AddToObj("Kind", "k");
+    RecVal->AddToObj("Body", "alpha beta alpha beta alpha beta alpha beta");
+    Store->AddRec(RecVal);
+    return Base;
+}
+
+} // namespace
+
+// Q4 (2026-11-12 review): an empty $or (top level or on a key) built an OR node without
+// children, which _Search dereferenced as a null record set. It now matches nothing
+TEST(StorageFixesTests, EmptyOrQueryMatchesNothing)
+{
+    const TStr FPath = "./storage_fixes_emptyor/";
+    PBase Base = NewQueryBase(FPath);
+    EXPECT_EQ(1, (int)Base->Search("{ \"$from\": \"QDoc\", \"Kind\": \"k\" }")->GetRecs());
+    EXPECT_EQ(0, (int)Base->Search("{ \"$from\": \"QDoc\", \"$or\": [] }")->GetRecs());
+    EXPECT_EQ(0, (int)Base->Search("{ \"$from\": \"QDoc\", \"Kind\": { \"$or\": [] } }")->GetRecs());
+    EXPECT_EQ(0, (int)Base->Search("{ \"$from\": \"QDoc\", \"Kind\": \"k\", \"$or\": [] }")->GetRecs());
+    // an empty list of conditions for a key is an error, not all records of the store
+    EXPECT_ANY_THROW(Base->Search("{ \"$from\": \"QDoc\", \"Kind\": [] }"));
+    Base.Clr();
+    TDir::DelNonEmptyDir(FPath);
+}
+
+// Q6 (2026-11-12 review): with a NEAR distance a position of the last word was counted
+// once for every item of the previous word near it. "alpha beta" x4: alpha is stored as
+// items {0,2,4} and {6}, beta as {1,3,5} and {7}; within 2 positions beta at 5 is near both
+// alpha items and was counted twice (frequency 5 instead of 4).
+// Q9: the positional query constructor validated its (still empty) member instead of the
+// word ids it was given
+TEST(StorageFixesTests, PositionalQueryFrequencyAndWordIds)
+{
+    const TStr FPath = "./storage_fixes_pos/";
+    PBase Base = NewQueryBase(FPath);
+    TWPt<TStore> Store = Base->GetStoreByStoreNm("QDoc");
+    const int KeyId = Base->GetIndexVoc()->GetKeyId(Store->GetStoreId(), "Body");
+    TUInt64V WordIdV; Base->GetIndexVoc()->GetWordIdV(KeyId, "alpha beta", WordIdV);
+    ASSERT_EQ(2, WordIdV.Len());
+    ASSERT_TRUE(Base->GetIndexVoc()->IsWordId(KeyId, WordIdV[0]));
+    ASSERT_TRUE(Base->GetIndexVoc()->IsWordId(KeyId, WordIdV[1]));
+    // phrase: each beta follows an alpha
+    TIntV PhraseDiffV; PhraseDiffV.Add(1);
+    PRecSet RecSet = Base->GetIndex()->SearchTextPos(Base, KeyId, WordIdV, PhraseDiffV);
+    ASSERT_EQ(1, (int)RecSet->GetRecs());
+    EXPECT_EQ(4, RecSet->GetRecFq(0));
+    // NEAR within 2 positions on either side: still the 4 positions of beta
+    TIntV NearDiffV; NearDiffV.Add(-2);
+    RecSet = Base->GetIndex()->SearchTextPos(Base, KeyId, WordIdV, NearDiffV);
+    ASSERT_EQ(1, (int)RecSet->GetRecs());
+    EXPECT_EQ(4, RecSet->GetRecFq(0));
+
+    // Q9: unknown word ids are rejected, known ones accepted
+    TUInt64V BadWordIdV; BadWordIdV.Add(WordIdV[0]); BadWordIdV.Add(1000000);
+    EXPECT_ANY_THROW({ TQueryItem Item(Base, "QDoc", "Body", BadWordIdV, PhraseDiffV); });
+    EXPECT_NO_THROW({ TQueryItem Item(Base, "QDoc", "Body", WordIdV, PhraseDiffV); });
+    Base.Clr();
+    TDir::DelNonEmptyDir(FPath);
+}
+
 // a non-paged store without a primary field: adding records (and later only
 // updating codebook values) grows the string codebook, which is saved in
 // .GenericStore - the file must be rewritten on close or the codebook ids

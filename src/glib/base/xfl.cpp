@@ -579,6 +579,7 @@ TFileNotify::TFileNotify(const TStr& _FileName, const bool& _AddTimeStamp,
 
 void TFileNotify::OpenNewFileForDate()
 {
+    std::lock_guard<std::recursive_mutex> Lock(FileMx);
     LastLogDate = TTm::GetCurLocTm().GetWebLogDateStr();
     FileName.ChangeChAll('\\', '/');
     TStr Path, FName;
@@ -592,6 +593,7 @@ void TFileNotify::OpenNewFileForDate()
 
 void TFileNotify::OnStatus(const TStr& MsgStr)
 {
+    std::lock_guard<std::recursive_mutex> Lock(FileMx);
     if (SeparateFilesForEachDay && TTm::GetCurLocTm().GetWebLogDateStr() != LastLogDate)
         OpenNewFileForDate();
     if (AddTimeStamp) {
@@ -613,6 +615,7 @@ void TFileNotify::OnStatus(const TStr& MsgStr)
 
 void TFileNotify::OnNotify(const TNotifyType& Type, const TStr& MsgStr)
 {
+    std::lock_guard<std::recursive_mutex> Lock(FileMx);
     if (SeparateFilesForEachDay && TTm::GetCurLocTm().GetWebLogDateStr() != LastLogDate)
         OpenNewFileForDate();
     TStr TypeStr = "";
@@ -625,18 +628,20 @@ void TFileNotify::OnNotify(const TNotifyType& Type, const TStr& MsgStr)
     else if (Type == ntStat)
         TypeStr = "STAT";
 
+    // only the prefix goes through PutStrFmt: it formats into a 10 KB buffer and used to
+    // cut every longer message short
     if (AddTimeStamp) {
         TTm NowTm = TTm::GetCurLocTm();
         if (SeparateFilesForEachDay)
-            File->PutStrFmt("[%s] %s: %s\n", NowTm.GetHMSTColonDotStr(true, false).CStr(),
-                            TypeStr.CStr(), MsgStr.CStr());
+            File->PutStrFmt("[%s] %s: ", NowTm.GetHMSTColonDotStr(true, false).CStr(),
+                            TypeStr.CStr());
         else
-            File->PutStrFmt("[%s %s] %s: %s\n", NowTm.GetYMDDashStr().CStr(),
-                            NowTm.GetHMSTColonDotStr(true, false).CStr(), TypeStr.CStr(),
-                            MsgStr.CStr());
+            File->PutStrFmt("[%s %s] %s: ", NowTm.GetYMDDashStr().CStr(),
+                            NowTm.GetHMSTColonDotStr(true, false).CStr(), TypeStr.CStr());
     }
     else
-        File->PutStrFmt("%s: %s\n", TypeStr.CStr(), MsgStr.CStr());
+        File->PutStrFmt("%s: ", TypeStr.CStr());
+    File->PutStrLn(MsgStr);
     if (FlushEachWrite)
         File->Flush();
 }

@@ -115,7 +115,7 @@ private:
   TLxSym Sym;
   TStr Str, UcStr, CmtStr;
   bool Bool; int Int; double Flt;
-  bool FltIsIntP; int64 FltInt64; // exact-integer sidecar of Flt (see TILx)
+  bool FltIsIntP, FltIsUInt64P; int64 FltInt64; uint64 FltUInt64; // exact-integer sidecar of Flt (see TILx)
   int SymLnN, SymLnChN, SymChN;
 public:
   TILxSymSt();
@@ -145,12 +145,21 @@ private:
   bool IsCmtAlw, IsRetEoln, IsSigNum, IsUniStr, IsCsSens;
   bool IsExcept, IsTabSep, IsList, IsIgnoreEscape;
   /// block buffer for GetCh - the per-character path paid TWO virtual calls
-  /// (Eof + GetCh) per input byte, ~100K indirect calls for a 50KB document
+  /// (Eof + GetCh) per input byte, ~100K indirect calls for a 50KB document.
+  /// Block reads rely on Len() being the bytes left, which holds only for the
+  /// in-memory streams (LxBfP); the others (stdin reports -1, a sub-process an
+  /// estimate, a file above 2GB overflows the int) read one character at a time
   char LxBf[1024];
   int LxBfC, LxBfL;
+  bool LxBfP;
   char GetCh(){
     Assert(Ch!=TCh::EofCh);
     PrevCh=Ch; LnChN++; ChN++;
+    if (!LxBfP){
+      Ch=((RSIn.Eof()) ? TCh::EofCh : RSIn.GetCh());
+      if (IsList){putchar(Ch);}
+      return Ch;
+    }
     if (LxBfC==LxBfL){
       const int Left=RSIn.Len();
       if (Left<=0){
@@ -172,8 +181,10 @@ public: // symbol state
   bool Bool; int Int; double Flt;
   /// exact-integer sidecar of Flt: JSON numbers always lex as syFlt/double,
   /// which silently rounds integers above 2^53 (large ids). When the token is a
-  /// plain integer of up to 18 digits, FltInt64 carries its exact value
-  bool FltIsIntP; int64 FltInt64;
+  /// plain integer in the int64 range, FltIsIntP is set and FltInt64 carries its
+  /// exact value; a larger positive one that fits a uint64 sets FltIsUInt64P
+  /// and FltUInt64 instead
+  bool FltIsIntP, FltIsUInt64P; int64 FltInt64; uint64 FltUInt64;
   int SymLnN, SymLnChN, SymChN;
   bool QuoteP;
   char QuoteCh;
