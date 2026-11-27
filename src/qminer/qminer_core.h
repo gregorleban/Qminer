@@ -3315,69 +3315,96 @@ private:
 public:
     /// Gix item to be used for storing records together with token positions
     class TQmGixItemPos {
-    public:
-        // struct used to store the positions in text where the word appears. Positions are set by modulo 2^10.
-        // values in the object are stored in incremental order. If multiple instances of TQmGixPosVals are stored in
-        // gix for the same word (when more than 3 occurances of the word in the document) then the ordering of values
-        // across the TQmGixPosVals instances also holds (Val3 is smaller than Val1 of the following TQmGixPosVals)
-        struct TQmGixPosVals {
-            uint Pos1 : 10;
-            uint Pos2 : 10;
-            uint Pos3 : 10;
-            uint Len : 2;
-
-            TQmGixPosVals() { memset(this, 0, sizeof(TQmGixPosVals)); };
-        };
-        // union required for serialization of the TQmGixPosVals struct
-        union TBitsetConverter {
-            TQmGixPosVals PosV;
-            TInt Int;
-            // we have to have a nontrivial constructor, otherwise we get some compile errors
-            TBitsetConverter() { memset(this, 0, sizeof(TBitsetConverter)); };
-        };
     private:
         /// Record Id
         TUInt RecId;
-        /// Vector of word positions stored as (Pos % 0xFF + 1).
-        /// Emtpy positions are marked as 0
-        TQmGixPosVals PosV;
+        /// The positions of the word in the text of the record, in one of two layouts:
+        ///  - narrow: 3 positions of 10 bits (bits 0-9, 10-19, 20-29), with the number of
+        ///    stored positions (1 to 3) in bits 30-31. This is the layout of every index
+        ///    built before the wide one existed, bit for bit
+        ///  - wide: 2 positions of 15 bits (bits 0-14, 15-29), bits 30-31 are 0
+        /// A position is stored as (Pos % Modulo) + 1 and 0 marks an unused slot, so the
+        /// narrow layout wraps after 1023 tokens and the wide one after 32767. Two words that
+        /// are a multiple of the modulo apart look adjacent, which makes a phrase match a long
+        /// text that does not contain it - the reason for the wide layout.
+        /// Values are stored in increasing order. If a word has more positions in a record
+        /// than fit into one item, the record has several items for the word and the ordering
+        /// also holds across them (the last position of an item is below the first of the next).
+        /// An item with positions tells its layout by itself: a narrow item always has a non-zero
+        /// count in bits 30-31, a wide one never. Reading needs no outside flag, only the first
+        /// Add to an empty item has to be told the layout (see TIndex::IsPosWide)
+        uint PosBits;
+
+        static const uint NarrowBits = 10;
+        static const uint NarrowMask = 0x3FF;
+        static const uint WideBits = 15;
+        static const uint WideMask = 0x7FFF;
+        static const uint LenShift = 30;
+        static const uint PosMask = 0x3FFFFFFF;
 
     public:
-        /// Number of positions
-        // 2^10 - modulo used to compute the position value+
+        /// Modulo of the narrow layout: 2^10 - 1, since 0 is reserved for an unused slot
         const static int Modulo;
+        /// Modulo of the wide layout: 2^15 - 1
+        const static int ModuloWide;
+        /// Number of positions that an item holds in the narrow and in the wide layout
+        const static int MxPosLen;
+        const static int MxPosLenWide;
 
         /// Default constructor for vectors
-        TQmGixItemPos(): RecId(TUInt::Mx) { }
+        TQmGixItemPos(): RecId(TUInt::Mx), PosBits(0) { }
         /// Start with record and no positons
-        TQmGixItemPos(const uint64& _RecId): RecId((uint)_RecId) { EAssertR(_RecId < TUInt::Mx, "RecId overflows the 32-bit pos-gix item"); }
+        TQmGixItemPos(const uint64& _RecId): RecId((uint)_RecId), PosBits(0) { EAssertR(_RecId < TUInt::Mx, "RecId overflows the 32-bit pos-gix item"); }
         /// Load from stream
         TQmGixItemPos(TSIn& SIn);
 
         /// Save to stream
         void Save(TSOut& SOut) const;
 
+        /// Modulo of a layout
+        static int GetModulo(const bool& WideP) { return WideP ? ModuloWide : Modulo; }
+        /// The value stored for the token at Pos (0-based) in the narrow layout
         static int GetPosByModulo(const int& Pos) { return (Pos % TQmGixItemPos::Modulo) + 1; }
+        /// The value stored for the token at Pos (0-based) in the given layout
+        static int GetPosByModulo(const int& Pos, const bool& WideP) { return (Pos % GetModulo(WideP)) + 1; }
 
         /// Get record id stored in the item
         uint64 GetRecId() const { return (uint64) RecId; }
         void SetRecId(const uint64& _RecId);
 
-        /// Check if the item is empty (== first position is set to 0)
-        bool Empty() const { return PosV.Pos1 == 0; }
-        /// Check if we still have space (== last position is set to 0)
-        bool IsSpace() const { return PosV.Pos3 == 0; }
+        /// Check if the item is empty (has no positions)
+        bool Empty() const { return PosBits == 0; }
+        /// True when the positions are stored in the wide layout. An empty item has no layout (false)
+        bool IsWide() const { return PosBits != 0 && (PosBits >> LenShift) == 0; }
+        /// True when the positions are stored in the narrow layout. An empty item has no layout (false)
+        bool IsNarrow() const { return (PosBits >> LenShift) != 0; }
+        /// Modulo of the layout of this item (of the narrow one for an empty item)
+        int GetModulo() const { return GetModulo(IsWide()); }
+        /// Check if we still have space for another position
+        bool IsSpace() const {
+            const uint Len = PosBits >> LenShift;
+            return Len != 0 ? Len < 3 : (PosBits >> WideBits) == 0;
+        }
         /// Get number of positions stored
-        int GetPosLen() const { return PosV.Len; }
+        int GetPosLen() const {
+            const uint Len = PosBits >> LenShift;
+            if (Len != 0) { return (int) Len; }
+            return (PosBits >> WideBits) != 0 ? 2 : (PosBits != 0 ? 1 : 0);
+        }
         /// Get position converted to int for easier handling outside
         int GetPos(const int& PosN) const;
+        /// The first (smallest) position, 0 for an empty item
+        uint GetFirstPos() const { return IsNarrow() ? (PosBits & NarrowMask) : (PosBits & WideMask); }
+        /// The raw bits of the positions (for tests of the storage format)
+        uint GetPosBits() const { return PosBits; }
 
         /// Add new position to the item and return true if the item became full
-        /// the positions are always added in increasing order - every added position should be higher than the last
-        bool Add(const int& Pos);
-        // is the value Pos already in the array of PosV values? If value is not used yet, it has value 0
-        // which is a reserved value and we can simply check all values in the PosV
-        bool IsIn(const int& Pos) { return Pos == PosV.Pos1 || Pos == PosV.Pos2 || Pos == PosV.Pos3; }
+        /// the positions are always added in increasing order - every added position should be higher than the last.
+        /// WideP gives the layout for the first position of an empty item; an item that has
+        /// positions keeps its layout
+        bool Add(const int& Pos, const bool& WideP = false);
+        // is the value Pos already in the stored positions?
+        bool IsIn(const int& Pos) const;
         /// Intersect keeping bigger positions that are within MaxDiff difference:
         /// Assumes that this is before Item and we only keep position when Item
         /// position is <= MaxDiff ahead of this. This contains only positions that
@@ -3387,15 +3414,17 @@ public:
         TQmGixItemPos Intersect(const TQmGixItemPos& Item, const int& MaxDiff, int& TotalMatchingDiff) const { return Intersect(Item, 1, MaxDiff, TotalMatchingDiff); }
         /// Same as above, but for MaxDiff > 0 the Item position must also be at least MinDiff
         /// ahead of this (MinDiff == MaxDiff asks for an exact distance, e.g. a phrase whose
-        /// stop words left position gaps in the index). MinDiff is ignored for NEAR (MaxDiff < 0)
+        /// stop words left position gaps in the index). MinDiff is ignored for NEAR (MaxDiff < 0).
+        /// The result has the layout of the two items; items of different layouts never match
+        /// (the positions of a record are all indexed in one layout)
         TQmGixItemPos Intersect(const TQmGixItemPos& Item, const int& MinDiff, const int& MaxDiff, int& TotalMatchingDiff) const;
 
         /// since we can have multiple items with same record id, two items are same if they have same record id and have the matching first position
         /// each position can appear only once for the same record.
-        bool operator==(const TQmGixItemPos& ItemPos) const { return RecId == ItemPos.RecId && PosV.Pos1 == ItemPos.PosV.Pos1; }
+        bool operator==(const TQmGixItemPos& ItemPos) const { return RecId == ItemPos.RecId && GetFirstPos() == ItemPos.GetFirstPos(); }
         /// Items are ordered according to record id followed by position. Each position value can appear only once.
         // Item with same RecId but higher position should appear later in the vector
-        bool operator<(const TQmGixItemPos& ItemPos) const { return RecId < ItemPos.RecId || (RecId == ItemPos.RecId && PosV.Pos1 < ItemPos.PosV.Pos1); }
+        bool operator<(const TQmGixItemPos& ItemPos) const { return RecId < ItemPos.RecId || (RecId == ItemPos.RecId && GetFirstPos() < ItemPos.GetFirstPos()); }
 
         /// Memory footprint
         uint64 GetMemUsed() const { return sizeof(TQmGixItemPos); }
@@ -3434,6 +3463,11 @@ private:
 
     /// Position inverted index
     mutable TPt<TGix<TQmGixKey, TQmGixItemPos> > GixPos;
+    /// Layout that the positions of this index are written in (see TQmGixItemPos):
+    /// wide = 2 positions of 15 bits per item, otherwise 3 positions of 10 bits
+    bool PosWideP;
+    /// True once the index holds positions: its layout can no longer be changed
+    bool PosLayoutFixedP;
 
     /// Location index (one for each key)
     THash<TInt, PGeoIndex> GeoIndexH;
@@ -3574,6 +3608,10 @@ private:
     /// Same as above, with minimum distances between the words (empty MinDiffV means 1 everywhere)
     void DoQueryPos(const int& KeyId, const TUInt64V& WordIdV, const TIntV& MinDiffV, const TIntV& MaxDiffV, TUInt64IntKdV& RecIdFqV) const;
 
+    /// take the position layout from the positions that the index already holds
+    void DetectPosLayout();
+    /// the layout of the positions in a position gix. False when it holds no positions
+    static bool DetectPosLayout(const TPt<TGix<TQmGixKey, TQmGixItemPos> >& Gix, bool& WideP);
     /// method that computes the GixItemPos items for the provided list of words
     void ComputeWordItemPos(const int& KeyId, const TUInt64V& WordIdV, const uint64& RecId, TVec<TPair<TUInt64, TQmGixItemPos>>& WordIdPosPrV);
 
@@ -3703,6 +3741,23 @@ public:
 
     /// get the list of items and their positions from the position index
     void GetPosItemV(const int& KeyId, const TUInt64& WordId, TVec<TQmGixItemPos>& ItemPosV);
+
+    /// True when the text positions of this index are stored with 15 bits (they wrap after
+    /// 32767 tokens of a text) and false when with 10 bits (they wrap after 1023 tokens)
+    bool IsPosWide() const { return PosWideP; }
+    /// True when the index already holds positions. They fix the layout: an index never
+    /// mixes the two, since a delete has to recompute the items exactly as they were added
+    bool IsPosLayoutFixed() const { return PosLayoutFixedP; }
+    /// Choose the layout of the text positions. Only an index without positions can change
+    /// it (a new one, or one whose position gix is rebuilt from scratch); asking for the
+    /// layout that the index already has is always fine
+    void SetPosWide(const bool& WideP);
+    /// Number of bits of a stored position in a layout: 15 or 10
+    static int GetPosBits(const bool& WideP) { return WideP ? 15 : 10; }
+    /// The layout of the positions in the position gix files of a folder, e.g. of a rebuilt
+    /// index that is not swapped in yet. Opens the files read-only. Returns false (and
+    /// WideP = false) when the folder has no position gix or it holds no positions
+    static bool GetPosLayoutOfGixFiles(const TStr& FPath, const int64& CacheSize, bool& WideP);
 
     /// Search inverted index using single key-word pair
     PRecSet SearchGix(const TWPt<TBase>& Base, const int& KeyId, const uint64& WordId) const;
@@ -4421,8 +4476,8 @@ PJsonVal GixStatsToJson(const TGixStats& stats);
 
 } // namespace
 
-// TQmGixItemPos::Save writes RecId (4 bytes) and the position bitset (4 bytes,
-// via TBitsetConverter) in declaration order - byte-identical to the in-memory
+// TQmGixItemPos::Save writes RecId (4 bytes) and the position bits (4 bytes)
+// in declaration order - byte-identical to the in-memory
 // layout - so vectors of it may use TVec's bulk flat-serialization path. The
 // other gix item types (TKeyDat pairs, TUInt) are covered by the generic
 // specializations; without this one the pos index serialized item-by-item,

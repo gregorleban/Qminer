@@ -5723,24 +5723,24 @@ TStr TIndex::TQmGixKeyStr::GetKeyNm(const TQmGixKey& Key) const {
     return KeyChA;
 }
 
-// we use 2^10-1 as the modulo. 10 because we use 10 bits to store the position in the text
-// and we remove 1 since we reserve one value (in our case 0) as representing "empty" value
+// the narrow layout uses 2^10-1 as the modulo: 10 bits store a position in the text
+// and one value (0) is reserved as the "empty" value. The wide layout has 15 bits
 const int TIndex::TQmGixItemPos::Modulo = 1023;
+const int TIndex::TQmGixItemPos::ModuloWide = 32767;
+const int TIndex::TQmGixItemPos::MxPosLen = 3;
+const int TIndex::TQmGixItemPos::MxPosLenWide = 2;
 
-TIndex::TQmGixItemPos::TQmGixItemPos(TSIn& SIn): RecId(SIn) {
-    TBitsetConverter Converter;
-    Assert(sizeof(TQmGixPosVals) == sizeof(TInt));
-    // store position
-    Converter.Int = TInt(SIn);
-    PosV = Converter.PosV;
+TIndex::TQmGixItemPos::TQmGixItemPos(TSIn& SIn): RecId(SIn), PosBits(0) {
+    // the positions are saved as the 4 bytes of an int
+    const TInt Int(SIn);
+    PosBits = (uint) Int.Val;
 }
 
 void TIndex::TQmGixItemPos::Save(TSOut& SOut) const {
     RecId.Save(SOut);
-    TBitsetConverter Converter;
-    Converter.PosV = PosV;
     // save the positions converted to int
-    Converter.Int.Save(SOut);
+    const TInt Int((int) PosBits);
+    Int.Save(SOut);
 }
 
 void TIndex::TQmGixItemPos::SetRecId(const uint64& _RecId) {
@@ -5751,41 +5751,51 @@ void TIndex::TQmGixItemPos::SetRecId(const uint64& _RecId) {
 
 int TIndex::TQmGixItemPos::GetPos(const int& PosN) const {
     Assert(PosN < GetPosLen());
-    switch (PosN) {
-        case 0: return PosV.Pos1;
-        case 1: return PosV.Pos2;
-        case 2: return PosV.Pos3;
-        default:
-            throw TQmExcept::New("[TIndex::TQmGixItemPos::GetPos] Asked for a value out of valid range");
+    if (PosN < 0 || PosN > 2) {
+        throw TQmExcept::New("[TIndex::TQmGixItemPos::GetPos] Asked for a value out of valid range");
     }
+    if (IsNarrow()) { return (int) ((PosBits >> (NarrowBits * PosN)) & NarrowMask); }
+    if (PosN > 1) {
+        throw TQmExcept::New("[TIndex::TQmGixItemPos::GetPos] Asked for a value out of valid range");
+    }
+    return (int) ((PosBits >> (WideBits * PosN)) & WideMask);
 }
 
-bool TIndex::TQmGixItemPos::Add(const int& Pos) {
+bool TIndex::TQmGixItemPos::Add(const int& Pos, const bool& WideP) {
     // make sure we still have place to store
     Assert(IsSpace());
     // make sure we are adding a nonzero value (0 is reserved for empty)
     Assert(Pos > 0);
-    // make sure the position is already < Modulo
-    Assert(Pos <= Modulo);
+    const int Len = GetPosLen();
+    // the first position decides the layout, the next ones keep it
+    const bool ItemWideP = Len == 0 ? WideP : IsWide();
+    Assert(ItemWideP == WideP);
+    // make sure the position is already <= Modulo
+    Assert(Pos <= GetModulo(ItemWideP));
     // make sure that we always add values in increasing order
-    Assert(PosV.Len < 1 || (uint) Pos > PosV.Pos1);
-    Assert(PosV.Len < 2 || (uint) Pos > PosV.Pos2);
-    Assert((uint) Pos > PosV.Pos3);
-    // store position
+    Assert(Len == 0 || Pos > GetPos(Len - 1));
     // store in the appropriate place
-    if (PosV.Pos1 == 0) {
-        PosV.Pos1 = Pos;
-        PosV.Len = 1;
-        return false;
-    } else if (PosV.Pos2 == 0) {
-        PosV.Pos2 = Pos;
-        PosV.Len = 2;
-        return false;
-    } else {
-        PosV.Pos3 = Pos;
-        PosV.Len = 3;
+    const uint Val = (uint) Pos;
+    if (ItemWideP) {
+        // the two bits of the count stay 0: they are what marks the item as wide
+        if (Len == 0) { PosBits = Val & WideMask; return false; }
+        // the second slot (a full item gets its last position replaced, as it always did)
+        PosBits = (PosBits & WideMask) | ((Val & WideMask) << WideBits);
         return true;
     }
+    // the next free slot (a full item gets its last position replaced, as it always did)
+    const uint SlotN = Len < 3 ? (uint) Len : 2;
+    const uint SlotShift = NarrowBits * SlotN;
+    PosBits = (PosBits & PosMask & ~(NarrowMask << SlotShift)) | ((Val & NarrowMask) << SlotShift) | ((SlotN + 1) << LenShift);
+    return SlotN == 2;
+}
+
+bool TIndex::TQmGixItemPos::IsIn(const int& Pos) const {
+    const int Len = GetPosLen();
+    for (int PosN = 0; PosN < Len; PosN++) {
+        if (GetPos(PosN) == Pos) { return true; }
+    }
+    return false;
 }
 
 // compute the intersection of the current item (this) and Item, where the allowed difference in positions
@@ -5798,6 +5808,14 @@ TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item
     TotalMatchingDiff = 0;
     // new item
     TQmGixItemPos _Item(RecId);
+    // nothing to match
+    if (PosLen1 == 0 || PosLen2 == 0) { return _Item; }
+    // the positions of a record are all in one layout. If the two items disagree, their
+    // positions are not comparable (they wrap at different lengths), so nothing matches
+    const bool WideP = IsWide();
+    if (WideP != Item.IsWide()) { return _Item; }
+    // the length that the positions of this layout wrap at
+    const int Mod = GetModulo(WideP);
     // go over all matches and compare them
     for (int PosN1 = 0; PosN1 < PosLen1; PosN1++) {
         const int Pos1 = GetPos(PosN1);
@@ -5810,19 +5828,19 @@ TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item
             // check if we are within the intersection, first simple case
             if (MaxDiff > 0 && (Pos1 + MinDiff) <= Pos2 && Pos2 <= (Pos1 + MaxDiff)) {
                 TotalMatchingDiff += Pos2 - Pos1;
-                _Item.Add(Pos2); break;
+                _Item.Add(Pos2, WideP); break;
             }
             // if MaxDiff is negative we have a match if Pos2 appears on the left OR right side of Pos1
             if (MaxDiff < 0 && abs(Pos2-Pos1) <= -MaxDiff) {
                 TotalMatchingDiff += abs(Pos2-Pos1);
-                _Item.Add(Pos2); break;
+                _Item.Add(Pos2, WideP); break;
             }
-            // check for special case when Pos2 is after the break (% 0xFF).
-            // in such case Pos2 is near 0 and we just offset it for 0xFF
-            if ((MaxDiff > 0 && (Pos1 + MinDiff) <= (Pos2 + Modulo) && (Pos2 + Modulo) <= (Pos1 + MaxDiff)) ||
-                (MaxDiff < 0 && Modulo - abs(Pos1 - Pos2) <= -MaxDiff))
+            // check for special case when Pos2 is after the break (the modulo of the layout).
+            // in such case Pos2 is near 0 and we just offset it for the modulo
+            if ((MaxDiff > 0 && (Pos1 + MinDiff) <= (Pos2 + Mod) && (Pos2 + Mod) <= (Pos1 + MaxDiff)) ||
+                (MaxDiff < 0 && Mod - abs(Pos1 - Pos2) <= -MaxDiff))
             {
-                TotalMatchingDiff += (Pos2 + Modulo) - Pos1;
+                TotalMatchingDiff += (Pos2 + Mod) - Pos1;
                 // if we have the case where Pos2 goes over the modulo we likely have a case
                 // where the values in _Item have higher values than Pos2. This would break the
                 // conditions so we have to create a new _Item where the values will be properly sorted
@@ -5831,7 +5849,7 @@ TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item
                 ValV.Add(Pos2);
                 TQmGixItemPos _Item2(RecId);
                 ValV.Sort();
-                for (int ItemPosN = 0; ItemPosN < ValV.Len(); ItemPosN++) { _Item2.Add(ValV[ItemPosN]); }
+                for (int ItemPosN = 0; ItemPosN < ValV.Len(); ItemPosN++) { _Item2.Add(ValV[ItemPosN], WideP); }
                 _Item = _Item2;
                 break;
             }
@@ -5934,6 +5952,55 @@ void TIndex::DoJoinQueryTiny(const int& KeyId, const TUInt64V& RecIdV, TUInt64In
 void TIndex::GetPosItemV(const int& KeyId, const TUInt64& WordId, TVec<TQmGixItemPos>& ItemPosV)
 {
     GixPos->GetItemV(TQmGixKey(KeyId, WordId), ItemPosV);
+}
+
+bool TIndex::DetectPosLayout(const TPt<TGix<TQmGixKey, TQmGixItemPos> >& Gix, bool& WideP) {
+    // every item with positions tells its layout, and an index has all its positions
+    // in one layout, so the first item found answers for the whole index. Only the first
+    // child vector of a posting list is read. Keys without items are rare (an itemset that
+    // became empty is removed when it is stored), the limit only bounds the cost at startup
+    const int MxCheckedKeys = 10000;
+    int CheckedKeys = 0;
+    int GixKeyId = Gix->FFirstKeyId();
+    while (Gix->FNextKeyId(GixKeyId) && CheckedKeys < MxCheckedKeys) {
+        CheckedKeys++;
+        // copy the key: loading an itemset can change the key dictionary
+        const TQmGixKey Key = Gix->GetKey(GixKeyId);
+        TPt<TGixItemSet<TQmGixKey, TQmGixItemPos> > ItemSet = Gix->GetItemSet(Key);
+        if (ItemSet.Empty() || ItemSet->GetItems() == 0) { continue; }
+        const TQmGixItemPos Item = ItemSet->GetItem(0);
+        if (Item.Empty()) { continue; }
+        WideP = Item.IsWide();
+        return true;
+    }
+    return false;
+}
+
+void TIndex::DetectPosLayout() {
+    bool WideP = false;
+    if (DetectPosLayout(GixPos, WideP)) {
+        PosWideP = WideP;
+        PosLayoutFixedP = true;
+    }
+}
+
+bool TIndex::GetPosLayoutOfGixFiles(const TStr& FPath, const int64& CacheSize, bool& WideP) {
+    WideP = false;
+    if (!TFile::Exists(TPath::Combine(FPath, "Index.GixPos.Gix"))) { return false; }
+    const TStr NrmFPath = (FPath.EndsWith("/") || FPath.EndsWith("\\")) ? FPath : FPath + "/";
+    TGixDefItemHandler<TQmGixKey, TQmGixItemPos> Handler;
+    TPt<TGix<TQmGixKey, TQmGixItemPos> > Gix = TGix<TQmGixKey, TQmGixItemPos>::New("Index.GixPos",
+        NrmFPath, faRdOnly, &Handler, CacheSize);
+    return DetectPosLayout(Gix, WideP);
+}
+
+void TIndex::SetPosWide(const bool& WideP) {
+    if (PosWideP == WideP) { return; }
+    QmAssertR(!PosLayoutFixedP, TStr::Fmt("The index stores its text positions with %d bits. An index that holds "
+        "positions cannot switch to %d bits - its position gix has to be rebuilt in the new layout",
+        GetPosBits(PosWideP), GetPosBits(WideP)));
+    QmAssertR(!IsReadOnly(), "Cannot change the position layout of a read-only index!");
+    PosWideP = WideP;
 }
 
 // return the first position >= StartN in ItemV (sorted by record id) where GetRecId() >= RecId, or ItemV.Len()
@@ -6084,6 +6151,10 @@ TIndex::TIndex(const TStr& _IndexFPath, const TFAccess& _Access, const PIndexVoc
         IndexFPath, Access, ItemHandlerPos, CacheSizePos, SplitLen);
     GixPos->SetSplitLenProvider(SplitLenProvider);
     MergerPos = new TGixDefMerger<TQmGixKey, TQmGixItemPos, TQmGixItemPos>;
+    // the positions of an index that already has some decide its position layout;
+    // an index without any starts narrow and can be switched with SetPosWide
+    PosWideP = false; PosLayoutFixedP = false;
+    if (Access != faCreate) { DetectPosLayout(); }
     // initialize location index
     TStr SphereFNm = IndexFPath + "Index.Geo";
     if (TFile::Exists(SphereFNm) && Access != faCreate) {
@@ -6624,7 +6695,7 @@ void TIndex::ComputeWordItemPos(const int& KeyId, const TUInt64V& WordIdV, const
     TVec<TPosWordIdPr> PosWordIdPrV(WordIdV.Len(), 0);
     for (int N = 0; N < WordIdV.Len(); N++) {
         if (WordIdV[N] >= TIndexVoc::PosGapWordId) { continue; }
-        PosWordIdPrV.Add(TPosWordIdPr(TQmGixItemPos::GetPosByModulo(N), WordIdV[N]));
+        PosWordIdPrV.Add(TPosWordIdPr(TQmGixItemPos::GetPosByModulo(N, PosWideP), WordIdV[N]));
     }
 
     // sort by positions by modulo. Positions are required to be sorted when we add them to index
@@ -6643,7 +6714,7 @@ void TIndex::ComputeWordItemPos(const int& KeyId, const TUInt64V& WordIdV, const
         // remember the last added value - makes sure we don't add the same value multiple times
         LastValItemPosPr.Val1 = Pos;
         // add the value Val to the TQmGixItemPos. If the object becomes full and we need to save it, we return true
-        const bool IsFull = LastValItemPosPr.Val2.Add(Pos);
+        const bool IsFull = LastValItemPosPr.Val2.Add(Pos, PosWideP);
         if (IsFull) {
             // since we used default constructor we have to set the rec id before putting it to gix
             LastValItemPosPr.Val2.SetRecId(RecId);
@@ -6684,6 +6755,8 @@ void TIndex::IndexTextPos(const int& KeyId, const TUInt64V& WordIdV, const uint6
     // compute the gix items to be added to gix
     TVec<TPair<TUInt64, TQmGixItemPos>> WordIdPosPrV;
     ComputeWordItemPos(KeyId, WordIdV, RecId, WordIdPosPrV);
+    // from the first stored position on, the index keeps its position layout
+    if (!WordIdPosPrV.Empty()) { PosLayoutFixedP = true; }
     for (int N = 0; N < WordIdPosPrV.Len(); N++) {
         GixPos->AddItem(TKeyWord(KeyId, WordIdPosPrV[N].Val1), WordIdPosPrV[N].Val2);
     }
