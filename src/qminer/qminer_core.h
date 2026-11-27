@@ -3414,7 +3414,9 @@ public:
         TQmGixItemPos Intersect(const TQmGixItemPos& Item, const int& MaxDiff, int& TotalMatchingDiff) const { return Intersect(Item, 1, MaxDiff, TotalMatchingDiff); }
         /// Same as above, but for MaxDiff > 0 the Item position must also be at least MinDiff
         /// ahead of this (MinDiff == MaxDiff asks for an exact distance, e.g. a phrase whose
-        /// stop words left position gaps in the index). MinDiff is ignored for NEAR (MaxDiff < 0).
+        /// stop words left position gaps in the index). MinDiff is ignored for NEAR (MaxDiff < 0):
+        /// there the Item position has to be 1 to -MaxDiff away, on either side. A position
+        /// never matches itself, so NEAR with the same word on both sides needs the word twice.
         /// The result has the layout of the two items; items of different layouts never match
         /// (the positions of a record are all indexed in one layout)
         TQmGixItemPos Intersect(const TQmGixItemPos& Item, const int& MinDiff, const int& MaxDiff, int& TotalMatchingDiff) const;

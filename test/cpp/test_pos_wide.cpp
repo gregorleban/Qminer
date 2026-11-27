@@ -328,6 +328,37 @@ TEST(PosWide, ItemIntersect)
     }
 }
 
+// NEAR needs two positions: one occurrence of a word is not near itself, so "x near/5 x"
+// only matches a text that has x twice
+TEST(PosWide, ItemIntersectNearNotItself)
+{
+    typedef TIndex::TQmGixItemPos TItem;
+    for (int WideN = 0; WideN <= 1; WideN++) {
+        const bool WideP = WideN == 1;
+        int TotalDiff = -1;
+        TItem One((uint64) 5); One.Add(10, WideP);
+        EXPECT_TRUE(One.Intersect(One, -5, TotalDiff).Empty());
+        EXPECT_EQ(0, TotalDiff);
+        // the word twice: each position is near the other one, and the result is in order
+        TItem Two((uint64) 5); Two.Add(10, WideP); Two.Add(13, WideP);
+        TItem R = Two.Intersect(Two, -5, TotalDiff);
+        ASSERT_EQ(2, R.GetPosLen());
+        EXPECT_EQ(10, R.GetPos(0));
+        EXPECT_EQ(13, R.GetPos(1));
+        EXPECT_EQ(6, TotalDiff);
+        EXPECT_EQ(WideP, R.IsWide());
+        EXPECT_TRUE(Two.Intersect(Two, -2, TotalDiff).Empty());
+        // another word next to it is found on either side, as before
+        TItem Other((uint64) 5); Other.Add(11, WideP);
+        EXPECT_EQ(1, One.Intersect(Other, -1, TotalDiff).GetPosLen());
+        EXPECT_EQ(1, Other.Intersect(One, -1, TotalDiff).GetPosLen());
+        // NEXT never matched a distance of 0
+        EXPECT_TRUE(One.Intersect(One, 1, 5, TotalDiff).Empty());
+        // and a position is not matched with itself across the wrap (near/x with x at the modulo)
+        EXPECT_TRUE(One.Intersect(One, -TItem::GetModulo(WideP), TotalDiff).Empty());
+    }
+}
+
 // the false match of a long text: "alpha" and "beta" are 1024 words apart
 TEST(PosWide, LongTextPhrase) { try {
     const TStr FPath = "./test/cpp/data/pos_wide_long_base/";

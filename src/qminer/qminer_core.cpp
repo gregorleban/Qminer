@@ -5798,9 +5798,23 @@ bool TIndex::TQmGixItemPos::IsIn(const int& Pos) const {
     return false;
 }
 
+// add Pos to Item, keeping the positions in increasing order (TQmGixItemPos::Add can only
+// append a position that is above the last one)
+static void AddPosSorted(TIndex::TQmGixItemPos& Item, const int& Pos, const bool& WideP) {
+    const int PosLen = Item.GetPosLen();
+    if (PosLen == 0 || Pos > Item.GetPos(PosLen - 1)) { Item.Add(Pos, WideP); return; }
+    TIntV ValV;
+    for (int PosN = 0; PosN < PosLen; PosN++) { ValV.Add(Item.GetPos(PosN)); }
+    ValV.Add(Pos);
+    ValV.Sort();
+    TIndex::TQmGixItemPos SortedItem(Item.GetRecId());
+    for (int ValN = 0; ValN < ValV.Len(); ValN++) { SortedItem.Add(ValV[ValN], WideP); }
+    Item = SortedItem;
+}
+
 // compute the intersection of the current item (this) and Item, where the allowed difference in positions
 // is between MinDiff and MaxDiff. If MaxDiff value is negative we have a match if Item pos is on the left or
-// right of a position in this (at most -MaxDiff apart, MinDiff is not used)
+// right of a position in this (at least 1 and at most -MaxDiff apart, MinDiff is not used)
 TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item, const int& MinDiff, const int& MaxDiff, int& TotalMatchingDiff) const {
     // first remember the length of boths items
     const int PosLen1 = GetPosLen();
@@ -5825,6 +5839,13 @@ TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item
             if (_Item.IsIn(Pos2)) {
                 continue;
             }
+            // NEAR: a position is not near itself. Two different words are never at the same
+            // position of a text, so equal positions are one occurrence of a word that is on
+            // both sides of the operator ("x near/5 x" needs x twice). NEXT can't match a
+            // distance of 0: its window starts at MinDiff
+            if (MaxDiff < 0 && Pos2 == Pos1) {
+                continue;
+            }
             // check if we are within the intersection, first simple case
             if (MaxDiff > 0 && (Pos1 + MinDiff) <= Pos2 && Pos2 <= (Pos1 + MaxDiff)) {
                 TotalMatchingDiff += Pos2 - Pos1;
@@ -5833,7 +5854,9 @@ TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item
             // if MaxDiff is negative we have a match if Pos2 appears on the left OR right side of Pos1
             if (MaxDiff < 0 && abs(Pos2-Pos1) <= -MaxDiff) {
                 TotalMatchingDiff += abs(Pos2-Pos1);
-                _Item.Add(Pos2, WideP); break;
+                // with the same word on both sides the kept positions don't come in increasing
+                // order: for the positions 10 and 13, 13 is kept for 10 and then 10 for 13
+                AddPosSorted(_Item, Pos2, WideP); break;
             }
             // check for special case when Pos2 is after the break (the modulo of the layout).
             // in such case Pos2 is near 0 and we just offset it for the modulo
@@ -5843,14 +5866,8 @@ TIndex::TQmGixItemPos TIndex::TQmGixItemPos::Intersect(const TQmGixItemPos& Item
                 TotalMatchingDiff += (Pos2 + Mod) - Pos1;
                 // if we have the case where Pos2 goes over the modulo we likely have a case
                 // where the values in _Item have higher values than Pos2. This would break the
-                // conditions so we have to create a new _Item where the values will be properly sorted
-                TIntV ValV;
-                for (int ItemPosN = 0; ItemPosN < _Item.GetPosLen(); ItemPosN++) { ValV.Add(_Item.GetPos(ItemPosN)); }
-                ValV.Add(Pos2);
-                TQmGixItemPos _Item2(RecId);
-                ValV.Sort();
-                for (int ItemPosN = 0; ItemPosN < ValV.Len(); ItemPosN++) { _Item2.Add(ValV[ItemPosN], WideP); }
-                _Item = _Item2;
+                // conditions so the values have to be put in their sorted order
+                AddPosSorted(_Item, Pos2, WideP);
                 break;
             }
         }
