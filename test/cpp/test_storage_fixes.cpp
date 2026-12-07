@@ -545,6 +545,13 @@ uint64 AddNamedRec(const TWPt<TStore>& Store, const TStr& Name)
     return Store->AddRec(RecVal);
 }
 
+// keeps the messages it is given, to check what TEnv::Error was told
+class TCollectNotify : public TNotify {
+public:
+    TStrV MsgV;
+    void OnStatus(const TStr& MsgStr) { MsgV.Add(MsgStr); }
+};
+
 } // namespace
 
 // Q1 (2026-11-12 review): the gix sums join frequencies, so re-adding a field join to its
@@ -616,11 +623,33 @@ TEST(StorageFixesTests, JoinReAddMoveAndFrequency)
     EXPECT_EQ(9, ArtStore->GetFieldInt64Safe(A1, InEventFqFieldId));
 
     // Q5: a frequency over the int16 range is clamped, and deleting it with the same
-    // frequency removes it
+    // frequency removes it. Each such add or partial delete is reported with its key
+    // and both record ids, and so is an add with a negative frequency (2026-12-07): the
+    // gix only says "negative item count <RecId>:<Fq>" when it drops the item later
+    TCollectNotify* ErrNotify = new TCollectNotify;
+    const PNotify OldErrNotify = TQm::TEnv::Error;
+    TQm::TEnv::Error = ErrNotify;
+    EventStore->AddJoin("tags", E0, A0, 100); // an ordinary frequency is not reported
+    EventStore->DelJoin("tags", E0, A0, 100);
+    EventStore->DelJoin("tags", E0, A0);      // nor is the delete of the whole join
+    EXPECT_EQ(0, ErrNotify->MsgV.Len());
     EventStore->AddJoin("tags", E0, A0, 40000);
     EXPECT_EQ(TUInt64IntPr(A0, (int)TSInt::Mx), GetJoin(EventStore, E0, "tags"));
     EventStore->DelJoin("tags", E0, A0, 40000);
     EXPECT_EQ(TUInt64IntPr(TUInt64::Mx, 0), GetJoin(EventStore, E0, "tags"));
+    EventStore->AddJoin("tags", E1, A1, TInt::Mn);
+    const TStrV ErrMsgV = ErrNotify->MsgV;
+    TQm::TEnv::Error = OldErrNotify;
+    // the gix may already have dropped the negative item and said so, without the key
+    ASSERT_LE(3, ErrMsgV.Len()) << TStr::GetStr(ErrMsgV, " | ").CStr();
+    for (int MsgN = 3; MsgN < ErrMsgV.Len(); MsgN++) {
+        EXPECT_STREQ(("Warning: negative item count " + TUInt64::GetStr(A1) + ":-32767!").CStr(), ErrMsgV[MsgN].CStr());
+    }
+    const TStr E0A0Str = "key 'Jointags' of store " + TUInt::GetStr(EventStore->GetStoreId()) +
+        ", word " + TUInt64::GetStr(E0) + ", record " + TUInt64::GetStr(A0);
+    EXPECT_STREQ(("Warning: small index add with frequency 40000 (stored as 32767): " + E0A0Str).CStr(), ErrMsgV[0].CStr());
+    EXPECT_STREQ(("Warning: small index partial delete with frequency 40000 (stored as -32767): " + E0A0Str).CStr(), ErrMsgV[1].CStr());
+    EXPECT_TRUE(ErrMsgV[2].StartsWith("Warning: small index add with frequency -2147483648 (stored as -32767): key 'Jointags'")) << ErrMsgV[2].CStr();
 
     // the state survives a save and reload
     TStorage::SaveBase(Base);
@@ -632,6 +661,8 @@ TEST(StorageFixesTests, JoinReAddMoveAndFrequency)
     EXPECT_EQ(TUInt64IntPr(TUInt64::Mx, 0), GetJoin(StoryStore, S1, "hasArticle"));
     EXPECT_EQ(TUInt64IntPr(TUInt64::Mx, 0), GetJoin(EventStore, E0, "hasArticle"));
     EXPECT_EQ(TUInt64IntPr(A1, 9), GetJoin(EventStore, E1, "hasArticle"));
+    // the add with the negative frequency left nothing behind
+    EXPECT_EQ(TUInt64IntPr(TUInt64::Mx, 0), GetJoin(EventStore, E1, "tags"));
     Base.Clr();
     TDir::DelNonEmptyDir(FPath);
 }

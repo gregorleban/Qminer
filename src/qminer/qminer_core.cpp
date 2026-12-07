@@ -6337,6 +6337,25 @@ static int16 GetSmallGixFq(const int& RecFq) {
     return (int16)TInt::GetInRng(RecFq, -(int)TSInt::Mx, (int)TSInt::Mx);
 }
 
+/// Reports a small-gix frequency that is negative or at/over the int16 limit. Such an add
+/// or partial delete is a mistake of the caller, and all the gix reports later, when it
+/// drops the item, is "negative item count <RecId>:<Fq>" - without the key, so the caller
+/// cannot be found from it. Only the first MxSmallGixFqNotes are reported per process
+static void NotifySmallGixFq(const TIndexVoc& IndexVoc, const bool& DeleteP, const int& KeyId,
+        const uint64& WordId, const uint64& RecId, const int& RecFq) {
+    if (RecFq >= 0 && RecFq < (int)TSInt::Mx) { return; }
+    static const int MxSmallGixFqNotes = 100;
+    static std::atomic<int> Notes(0);
+    const int NoteN = Notes.fetch_add(1);
+    if (NoteN >= MxSmallGixFqNotes || TEnv::Error.Empty()) { return; }
+    const TIndexKey& Key = IndexVoc.GetKey(KeyId);
+    const int StoredFq = DeleteP ? -(int)GetSmallGixFq(RecFq) : (int)GetSmallGixFq(RecFq);
+    TEnv::Error->OnStatusFmt("Warning: small index %s with frequency %d (stored as %d): key '%s' of store %u, word %s, record %s%s",
+        DeleteP ? "partial delete" : "add", RecFq, StoredFq, Key.GetKeyNm().CStr(), Key.GetStoreId(),
+        TUInt64::GetStr(WordId).CStr(), TUInt64::GetStr(RecId).CStr(),
+        (NoteN + 1 == MxSmallGixFqNotes) ? ". Further ones are not reported" : "");
+}
+
 void TIndex::IndexGix(const int& KeyId, const uint64& WordId, const uint64& RecId, const int& RecFq) {
     // -1 should never come to here
     Assert(KeyId != -1);
@@ -6352,6 +6371,7 @@ void TIndex::IndexGix(const int& KeyId, const uint64& WordId, const uint64& RecI
         // always-on guard: the (uint) cast silently WRAPS for RecId >= 2^32 and
         // would corrupt the postings of an unrelated record
         QmAssertR(RecId < (uint64)TUInt::Mx, "[TIndex::IndexGix] RecId overflows the 32-bit small-gix item");
+        NotifySmallGixFq(*IndexVoc, false, KeyId, WordId, RecId, RecFq);
         GixSmall->AddItem(TKeyWord(KeyId, WordId), TQmGixItemSmall((uint)RecId, GetSmallGixFq(RecFq))); break;
     case oikgtTiny:
         QmAssertR(RecId < (uint64)TUInt::Mx, "[TIndex::IndexGix] RecId overflows the 32-bit tiny-gix item");
@@ -6438,6 +6458,7 @@ void TIndex::DeleteGix(const int& KeyId, const uint64& WordId, const uint64& Rec
         case oikgtFull:
             GixFull->AddItem(TKeyWord(KeyId, WordId), TQmGixItemFull(RecId, -RecFq)); break;
         case oikgtSmall:
+            NotifySmallGixFq(*IndexVoc, true, KeyId, WordId, RecId, RecFq);
             GixSmall->AddItem(TKeyWord(KeyId, WordId), TQmGixItemSmall((uint)RecId, (int16)-GetSmallGixFq(RecFq))); break;
         case oikgtTiny:
             GixTiny->DelItem(TKeyWord(KeyId, WordId), TQmGixItemTiny((uint)RecId)); break;
