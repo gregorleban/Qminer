@@ -922,3 +922,162 @@ TEST(StorageFixesTests, DenseTrimNoReallocKeepsSemantics)
     }
     TDir::DelNonEmptyDir(FPath);
 }
+
+///////////////////////////////////////////////////////////////////////////////
+// TInMemStorage opened with lazy loading (fix of 2026-11-25). The values are
+// read from disk a whole block at a time, on the first read of one of them, and
+// a block is written back whole. A write into a block that was never read
+// (SetVal, or AddVal into the partly filled last block) used to save the other
+// values of that block empty, and after such an AddVal a read of the block ran
+// past the end of its stored blob. Both now load the block first.
+
+namespace {
+
+const int InMemBlockSize = 5;
+
+TStr GetInMemVal(const int& ValN) { return TStr::Fmt("value-%d", ValN); }
+
+TStrV GetInMemValV(const int& Vals)
+{
+    TStrV ValV;
+    for (int ValN = 0; ValN < Vals; ValN++) { ValV.Add(GetInMemVal(ValN)); }
+    return ValV;
+}
+
+// creates a storage with the values "value-0", "value-1", ... and closes it
+void CreateInMemStorage(const TStr& FPath, const int& Vals)
+{
+    FreshDir(FPath);
+    PBlobBs BlobBs = TMBlobBs::New(FPath + "blobs", faCreate);
+    TStorage::TInMemStorage Storage(FPath + "storage", BlobBs, InMemBlockSize);
+    for (int ValN = 0; ValN < Vals; ValN++) {
+        EXPECT_EQ((uint64)ValN, Storage.AddVal(TMem(GetInMemVal(ValN))));
+    }
+}
+
+TStr GetInMemStorageVal(const TStorage::TInMemStorage& Storage, const uint64& ValId)
+{
+    TMem Mem; Storage.GetVal(ValId, Mem);
+    return Mem.GetAsStr();
+}
+
+// reopens the storage with everything loaded and compares what was saved with
+// ExpectedV (ExpectedV[0] is the value with the id FirstValId)
+void CheckInMemStorage(const TStr& FPath, const TStrV& ExpectedV, const uint64& FirstValId = 0)
+{
+    PBlobBs BlobBs = TMBlobBs::New(FPath + "blobs", faRdOnly);
+    TStorage::TInMemStorage Storage(FPath + "storage", BlobBs, faRdOnly);
+    ASSERT_EQ((uint64)ExpectedV.Len(), Storage.Len());
+    ASSERT_EQ(FirstValId, Storage.GetFirstValId());
+    for (int ValN = 0; ValN < ExpectedV.Len(); ValN++) {
+        EXPECT_STREQ(ExpectedV[ValN].CStr(), GetInMemStorageVal(Storage, FirstValId + ValN).CStr()) << "value id " << (FirstValId + ValN);
+    }
+}
+
+} // namespace
+
+// SetVal as the first access to a block: the other values of the block must be
+// saved as they were
+TEST(StorageFixesTests, InMemStorageLazySetValKeepsRestOfBlock)
+{
+    const TStr FPath = "./storage_fixes_inmem_setval/";
+    const int Vals = 12; // the blocks hold the values 0-4, 5-9 and 10-11
+    CreateInMemStorage(FPath, Vals);
+    TStrV ExpectedV = GetInMemValV(Vals);
+    {
+        PBlobBs BlobBs = TMBlobBs::New(FPath + "blobs", faUpdate);
+        TStorage::TInMemStorage Storage(FPath + "storage", BlobBs, faUpdate, true);
+        // the middle block is only written, never read
+        Storage.SetVal(7, TMem(TStr("changed-7"))); ExpectedV[7] = "changed-7";
+        // the last block is written and then read: the read returns the new value
+        // and the stored values next to it
+        Storage.SetVal(11, TMem(TStr("changed-11"))); ExpectedV[11] = "changed-11";
+        EXPECT_STREQ(ExpectedV[11].CStr(), GetInMemStorageVal(Storage, 11).CStr());
+        EXPECT_STREQ(ExpectedV[10].CStr(), GetInMemStorageVal(Storage, 10).CStr());
+    }
+    CheckInMemStorage(FPath, ExpectedV);
+    TDir::DelNonEmptyDir(FPath);
+}
+
+// AddVal into the partly filled last block, with no read of that block: the
+// values the block already had must be saved as they were
+TEST(StorageFixesTests, InMemStorageLazyAddValKeepsPartlyFilledLastBlock)
+{
+    const TStr FPath = "./storage_fixes_inmem_addval/";
+    const int Vals = 12; // the last block holds 2 of its 5 values
+    CreateInMemStorage(FPath, Vals);
+    TStrV ExpectedV = GetInMemValV(Vals);
+    {
+        PBlobBs BlobBs = TMBlobBs::New(FPath + "blobs", faUpdate);
+        TStorage::TInMemStorage Storage(FPath + "storage", BlobBs, faUpdate, true);
+        EXPECT_EQ((uint64)12, Storage.AddVal(TMem(TStr("added-12")))); ExpectedV.Add("added-12");
+    }
+    CheckInMemStorage(FPath, ExpectedV);
+    TDir::DelNonEmptyDir(FPath);
+}
+
+// the same, and the block is read before it is saved: the block in memory is
+// then longer than its blob on disk. More values are added until a new block starts
+TEST(StorageFixesTests, InMemStorageLazyAddValThenReadOfTheBlock)
+{
+    const TStr FPath = "./storage_fixes_inmem_addread/";
+    const int Vals = 12;
+    CreateInMemStorage(FPath, Vals);
+    TStrV ExpectedV = GetInMemValV(Vals);
+    {
+        PBlobBs BlobBs = TMBlobBs::New(FPath + "blobs", faUpdate);
+        TStorage::TInMemStorage Storage(FPath + "storage", BlobBs, faUpdate, true);
+        for (int ValN = Vals; ValN < Vals + 4; ValN++) {
+            const TStr Val = TStr::Fmt("added-%d", ValN);
+            EXPECT_EQ((uint64)ValN, Storage.AddVal(TMem(Val))); ExpectedV.Add(Val);
+            EXPECT_STREQ(ExpectedV[10].CStr(), GetInMemStorageVal(Storage, 10).CStr());
+            EXPECT_STREQ(Val.CStr(), GetInMemStorageVal(Storage, ValN).CStr());
+        }
+        EXPECT_EQ((uint64)(Vals + 4), Storage.Len());
+    }
+    CheckInMemStorage(FPath, ExpectedV);
+    TDir::DelNonEmptyDir(FPath);
+}
+
+// AddVal that starts a new block has no block to load: an empty storage, and a
+// storage whose last block is full
+TEST(StorageFixesTests, InMemStorageLazyAddValStartsNewBlock)
+{
+    const TStr FPath = "./storage_fixes_inmem_newblock/";
+    for (const int Vals : { 0, 2 * InMemBlockSize }) {
+        CreateInMemStorage(FPath, Vals);
+        TStrV ExpectedV = GetInMemValV(Vals);
+        {
+            PBlobBs BlobBs = TMBlobBs::New(FPath + "blobs", faUpdate);
+            TStorage::TInMemStorage Storage(FPath + "storage", BlobBs, faUpdate, true);
+            EXPECT_EQ((uint64)Vals, Storage.AddVal(TMem(TStr("added")))); ExpectedV.Add("added");
+        }
+        CheckInMemStorage(FPath, ExpectedV);
+    }
+    TDir::DelNonEmptyDir(FPath);
+}
+
+// after the first block was deleted the value ids no longer start at 0: the
+// writes must load the block of the value's position, not of its id
+TEST(StorageFixesTests, InMemStorageLazyWritesAfterDelVals)
+{
+    const TStr FPath = "./storage_fixes_inmem_delvals/";
+    CreateInMemStorage(FPath, 12);
+    {
+        // deletes the values 0-5: the first block is dropped, value 5 stays in its block
+        PBlobBs BlobBs = TMBlobBs::New(FPath + "blobs", faUpdate);
+        TStorage::TInMemStorage Storage(FPath + "storage", BlobBs, faUpdate);
+        Storage.DelVals(6);
+        EXPECT_EQ((uint64)6, Storage.GetFirstValId());
+    }
+    TStrV ExpectedV;
+    for (int ValN = 6; ValN < 12; ValN++) { ExpectedV.Add(GetInMemVal(ValN)); }
+    {
+        PBlobBs BlobBs = TMBlobBs::New(FPath + "blobs", faUpdate);
+        TStorage::TInMemStorage Storage(FPath + "storage", BlobBs, faUpdate, true);
+        Storage.SetVal(8, TMem(TStr("changed-8"))); ExpectedV[8 - 6] = "changed-8";
+        EXPECT_EQ((uint64)12, Storage.AddVal(TMem(TStr("added-12")))); ExpectedV.Add("added-12");
+    }
+    CheckInMemStorage(FPath, ExpectedV, 6);
+    TDir::DelNonEmptyDir(FPath);
+}
