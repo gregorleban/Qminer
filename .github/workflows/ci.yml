@@ -9,7 +9,10 @@ on:
 jobs:
   test-linux:
     name: Build + unit tests (Ubuntu)
-    runs-on: ubuntu-latest
+    # pinned: ubuntu-latest is now ubuntu-26.04, which ships Node 24. Its node-gyp builds
+    # glib as C++20, and glib does not compile as C++20 (the TNum comparison operators are
+    # ambiguous, src/glib/mine fails first). The backend CI is pinned the same way
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,7 +25,7 @@ jobs:
             build-essential cmake ninja-build \
             libre2-dev uuid-dev \
             python3 python-is-python3
-          # node is preinstalled on ubuntu-latest runners; node-gyp comes via npm
+          # node is preinstalled on the ubuntu runners; node-gyp comes via npm
 
       # binding.gyp's static-library targets produce build/Release/glib.a and
       # build/Release/qminer.a - the only artefacts the C++ tests link against.
