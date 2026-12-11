@@ -6040,6 +6040,30 @@ static int GallopToRecIdPos(const TVec<TIndex::TQmGixItemPos>& ItemV, const uint
     return Lo;
 }
 
+// keep in ItemV the items of the records that FilterV has an item for. Both are sorted by record id
+static void KeepRecIdsOfPos(TVec<TIndex::TQmGixItemPos>& ItemV, const TVec<TIndex::TQmGixItemPos>& FilterV) {
+    TVec<TIndex::TQmGixItemPos> KeptV;
+    const int Len = ItemV.Len();
+    const int FilterLen = FilterV.Len();
+    int ItemN = 0, FilterN = 0;
+    while (ItemN < Len && FilterN < FilterLen) {
+        const uint64 RecId = ItemV[ItemN].GetRecId();
+        const uint64 FilterRecId = FilterV[FilterN].GetRecId();
+        if (FilterRecId < RecId) {
+            FilterN = GallopToRecIdPos(FilterV, RecId, FilterN);
+        }
+        else if (RecId < FilterRecId) {
+            ItemN = GallopToRecIdPos(ItemV, FilterRecId, ItemN);
+        }
+        else {
+            // all the items of the record. The other items that FilterV has for it are skipped in the next round
+            while (ItemN < Len && ItemV[ItemN].GetRecId() == RecId) { KeptV.Add(ItemV[ItemN]); ItemN++; }
+            FilterN++;
+        }
+    }
+    ItemV.MoveFrom(KeptV);
+}
+
 void TIndex::DoQueryPos(const int& KeyId, const TUInt64V& WordIdV,
         const TIntV& MinDiffV, const TIntV& MaxDiffV, TUInt64IntKdV& RecIdFqV) const {
 
@@ -6053,11 +6077,37 @@ void TIndex::DoQueryPos(const int& KeyId, const TUInt64V& WordIdV,
     int MinFoundDist;
     // if no words, no results!
     if (WordIdV.Empty()) { return; }
+    // The words are matched from the left, so the work is set by the first two words: for every
+    // record that has both, each item of the one is compared with each item of the other. When both
+    // are frequent and a later word is rare ("in the wake of" in an index without stop words), almost
+    // all of that work is for records that the rare word drops afterwards. So when the rarest word
+    // stands after the second one, only the records that have it are matched. A record without the
+    // word can't match and the records are matched independently of each other, so the result is the
+    // same. The number of items of a word is in the header of its list: finding the rarest word
+    // loads no list
+    int RareWordN = -1;
+    if (WordIdV.Len() > 2) {
+        TIntV ItemsV(WordIdV.Len(), 0);
+        int MinWordN = 0;
+        for (int WordN = 0; WordN < WordIdV.Len(); WordN++) {
+            ItemsV.Add(GixPos->GetItemSet(TQmGixKey(KeyId, WordIdV[WordN]))->GetItems());
+            if (ItemsV[WordN] < ItemsV[MinWordN]) { MinWordN = WordN; }
+        }
+        // not worth another pass over the first list when the word is about as frequent as the first two
+        if (MinWordN >= 2 && 2 * (int64)ItemsV[MinWordN] <= (int64)MIN(ItemsV[0], ItemsV[1])) { RareWordN = MinWordN; }
+    }
     // get records for the first word from the index and
     // store it into the running result candidate vector
     TVec<TQmGixItemPos> CurrentItemV;
     GixPos->GetItemV(TQmGixKey(KeyId, WordIdV[0]), CurrentItemV);
     Assert(CurrentItemV.IsSorted());
+    // the items of the rare word: they pick the records now and are matched when its turn comes
+    TVec<TQmGixItemPos> RareItemV;
+    if (RareWordN != -1) {
+        GixPos->GetItemV(TQmGixKey(KeyId, WordIdV[RareWordN]), RareItemV);
+        Assert(RareItemV.IsSorted());
+        KeepRecIdsOfPos(CurrentItemV, RareItemV);
+    }
     // now filter down the results by intersecting with subsequent words
     for (int WordN = 1; WordN < WordIdV.Len(); WordN++) {
         // stop in case we are out of candidates
@@ -6067,7 +6117,8 @@ void TIndex::DoQueryPos(const int& KeyId, const TUInt64V& WordIdV,
         const int& MaxDiff = MaxDiffV[WordN - 1];
         // get new word items
         TVec<TQmGixItemPos> WordItemV;
-        GixPos->GetItemV(TQmGixKey(KeyId, WordIdV[WordN]), WordItemV);
+        if (WordN == RareWordN) { WordItemV.MoveFrom(RareItemV); }
+        else { GixPos->GetItemV(TQmGixKey(KeyId, WordIdV[WordN]), WordItemV); }
         Assert(WordItemV.IsSorted());
         // intersect the lists. both vectors are sorted by record id so we merge them run by run, using
         // galloping search to skip the long stretches of the (typically much longer) word vector that
