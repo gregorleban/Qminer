@@ -54,6 +54,13 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX "/test_main\\.cpp$") # vestigial old main
 # (The stale hyphen test-*.cpp duplicates of the maintained test_*.cpp files,
 # and the broken test-aggr.cpp, were deleted 2026-07-30 - no exclusions needed.)
 
+# Benchmarks that live in test/perf/<name>/bench_*.cpp are gtest tests too. They are
+# compiled into this binary, so that they keep building, and skip themselves unless
+# QM_BENCH is set. (test/perf/memheap is a program of its own, with its own main and
+# Makefile.)
+file(GLOB PERF_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../perf/*/bench_*.cpp")
+list(APPEND TEST_SOURCES ${PERF_SOURCES})
+
 # glib.a's mine.o wraps LIBSVM but the implementation is a separate third-party
 # TU (built by binding.gyp on the node path) - compile it into the test binary
 set(LIBSVM_SRC "${QMINER_ROOT}/src/third_party/libsvm/svm.cpp")
